@@ -1,124 +1,155 @@
-"""OpenCV window creation, placement, and native styling helpers."""
+"""The window as the system sees it: how large it can be, where it opens, when it is closed."""
 
 import ctypes
-from typing import Optional, Tuple
+import sys
+from ctypes import wintypes
+from dataclasses import dataclass
+from typing import Optional
 
 import cv2
-import numpy as np
+
+from cv_scribble_diffusion.config import Size
+from cv_scribble_diffusion.ui.shapes import Colour
+
+_SMALLEST_SCALE = 0.5  # below this, nothing can be read any more
+
+# Names of the Windows API.
+_SM_CYCAPTION = 4
+_SM_CXSIZEFRAME = 32
+_SM_CYSIZEFRAME = 33
+_SM_CXPADDEDBORDER = 92
+_SPI_GETWORKAREA = 0x30
+_GWL_STYLE = -16
+_WS_MAXIMIZEBOX = 0x10000
+_SWP_ONLY_THE_FRAME = 0x37  # not the size, place, order, or focus, but draw the frame anew
+_NORMAL_DPI = 96
+_DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+_DWMWA_CAPTION_COLOR = 35
 
 
-GWL_STYLE = -16
-GWL_EXSTYLE = -20
-WS_POPUP = 0x80000000
-WS_VISIBLE = 0x10000000
-WS_EX_WINDOWEDGE = 0x00000100
-WS_EX_CLIENTEDGE = 0x00000200
-SWP_NOMOVE = 0x0002
-SWP_NOZORDER = 0x0004
-SWP_FRAMECHANGED = 0x0020
-DWMWA_NCRENDERING_POLICY = 2
-DWMNCRP_DISABLED = 1
+@dataclass(frozen=True)
+class Screen:
+    """The part of the main screen that a window can use, without the taskbar."""
+    left: int
+    top: int
+    width: int
+    height: int
+    frame: Size   # what the frame of a window adds to its width and height
+    scale: float  # how much larger the user wants everything; 1 is normal
 
 
-def create_app_window(window_name: str, window_size: Tuple[int, int], borderless: bool = True) -> bool:
-    """Create the OpenCV app window and return whether borderless styling was applied."""
-    cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
-    applied = False
-    if borderless:
-        applied = apply_borderless_window(window_name, window_size)
-    center_window(window_name, window_size)
-    return applied
+def read_screen(user32=None) -> Optional[Screen]:
+    """Look at the main screen. Returns None on systems that OpenCV cannot tell about.
+
+    Has to be called before the first window opens: Windows then leaves the
+    enlarging to the app, instead of stretching a small window until it is blurred.
+    """
+    try:
+        user32 = user32 or ctypes.windll.user32
+    except AttributeError:  # only Windows has it
+        return None
+    user32.SetProcessDPIAware()
+    area = wintypes.RECT()
+    if not user32.SystemParametersInfoW(_SPI_GETWORKAREA, 0, ctypes.byref(area), 0):
+        return None
+    padding = user32.GetSystemMetrics(_SM_CXPADDEDBORDER)
+    frame = (2 * (user32.GetSystemMetrics(_SM_CXSIZEFRAME) + padding),
+             2 * (user32.GetSystemMetrics(_SM_CYSIZEFRAME) + padding)
+             + user32.GetSystemMetrics(_SM_CYCAPTION))
+    return Screen(area.left, area.top, area.right - area.left, area.bottom - area.top,
+                  frame, user32.GetDpiForSystem() / _NORMAL_DPI)
 
 
-def center_window(window_name: str, window_size: Tuple[int, int]) -> Optional[Tuple[int, int]]:
-    """Best-effort centering for an OpenCV window on the primary display."""
-    screen = screen_size()
+def fitting_scale(size: Size, screen: Optional[Screen], wanted: float = 0.0) -> float:
+    """The scale for a window whose content has this *size* at a scale of 1.
+
+    Without a *wanted* one it is the scale of the screen. If the window would be
+    larger than the screen, it is a smaller one.
+    """
     if screen is None:
-        return None
-    x, y = center_position(window_size, screen)
-    try:
-        cv2.moveWindow(window_name, x, y)
-    except cv2.error:
-        return None
-    return (x, y)
+        return wanted or 1.0
+    largest = min((screen.width - screen.frame[0]) / size[0],
+                  (screen.height - screen.frame[1]) / size[1])
+    return max(_SMALLEST_SCALE, min(wanted or screen.scale, largest))
 
 
-def center_position(window_size: Tuple[int, int], display_size: Tuple[int, int]) -> Tuple[int, int]:
-    """Return a non-negative centered top-left position."""
-    ww, wh = window_size
-    sw, sh = display_size
-    return (max(0, (int(sw) - int(ww)) // 2), max(0, (int(sh) - int(wh)) // 2))
+def open_window(name: str, size: Size, screen: Optional[Screen], colour: Colour):
+    """Open a window for content of this *size*, in the middle of the screen if that is known.
+
+    *colour* is the one behind the content, which the title bar gets as well where it can.
+    """
+    # The plain kind: some builds of OpenCV would add a toolbar and shortcuts of their own.
+    cv2.namedWindow(name, cv2.WINDOW_AUTOSIZE | cv2.WINDOW_GUI_NORMAL)
+    if screen is not None:
+        _remove_maximize_button(name)
+        _colour_title_bar(name, colour)
+        cv2.moveWindow(
+            name,
+            screen.left + max(0, screen.width - screen.frame[0] - size[0]) // 2,
+            screen.top + max(0, screen.height - screen.frame[1] - size[1]) // 2)
 
 
-def screen_size(user32=None) -> Optional[Tuple[int, int]]:
-    """Return primary display size via Win32 metrics when available."""
-    try:
-        user32 = user32 or ctypes.windll.user32
-        width = int(user32.GetSystemMetrics(0))
-        height = int(user32.GetSystemMetrics(1))
-    except Exception:
-        return None
-    if width <= 0 or height <= 0:
-        return None
-    return (width, height)
+def _remove_maximize_button(name: str, user32=None):
+    """The content has a fixed size, so a maximised window would be mostly empty."""
+    user32 = user32 or ctypes.windll.user32
+    window = wintypes.HWND(user32.FindWindowW(None, name))
+    if window:
+        style = user32.GetWindowLongW(window, _GWL_STYLE)
+        user32.SetWindowLongW(window, _GWL_STYLE, style & ~_WS_MAXIMIZEBOX)
+        user32.SetWindowPos(window, None, 0, 0, 0, 0, _SWP_ONLY_THE_FRAME)
 
 
-def apply_borderless_window(
-    window_name: str,
-    window_size: Tuple[int, int],
-    user32=None,
-    dwmapi=None,
-) -> bool:
-    """Apply borderless Win32 popup styling to an existing OpenCV window."""
-    try:
-        user32 = user32 or ctypes.windll.user32
-    except Exception:
+def _colour_title_bar(name: str, colour: Colour, user32=None, dwmapi=None):
+    """Give the title bar a colour. Older versions of Windows can only make it dark or light."""
+    user32, dwmapi = user32 or ctypes.windll.user32, dwmapi or ctypes.windll.dwmapi
+    window = wintypes.HWND(user32.FindWindowW(None, name))
+    if window:
+        blue, green, red = colour
+        values = {_DWMWA_USE_IMMERSIVE_DARK_MODE: int(max(colour) < 128),
+                  _DWMWA_CAPTION_COLOR: blue << 16 | green << 8 | red}
+        for attribute, value in values.items():
+            value = wintypes.DWORD(value)
+            # A version that does not know one of them says so and changes nothing.
+            dwmapi.DwmSetWindowAttribute(
+                window, attribute, ctypes.byref(value), ctypes.sizeof(value))
+
+
+def mouse_left(name: str, user32=None) -> bool:
+    """Whether the mouse is not on the content of the window. Only for Windows.
+
+    OpenCV reports where the mouse is on the content, but not that it has left it.
+    """
+    user32 = user32 or ctypes.windll.user32
+    window, place = wintypes.HWND(user32.FindWindowW(None, name)), wintypes.POINT()
+    if not window or not user32.GetCursorPos(ctypes.byref(place)):
         return False
-
-    width, height = int(window_size[0]), int(window_size[1])
-    if width <= 0 or height <= 0:
-        return False
-
-    _prime_window(window_name, width, height)
-    hwnd = int(user32.FindWindowW(None, window_name) or 0)
-    if hwnd == 0:
-        return False
-
-    _set_window_long(user32, hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE)
-    ex_style = _get_window_long(user32, hwnd, GWL_EXSTYLE)
-    _set_window_long(user32, hwnd, GWL_EXSTYLE, ex_style & ~(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE))
-    user32.SetWindowPos(
-        hwnd, None, 0, 0, width, height,
-        SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
-    )
-    _disable_dwm_shadow(hwnd, dwmapi)
-    return True
+    # OpenCV puts the content into a window of its own inside the one with the title bar.
+    content = user32.FindWindowExW(window, None, None, None)
+    return bool(content) and user32.WindowFromPoint(place) != content
 
 
-def _prime_window(window_name: str, width: int, height: int):
-    """Show a blank frame so Win32 can find the native OpenCV window handle."""
-    blank = np.zeros((height, width, 3), dtype=np.uint8)
-    cv2.imshow(window_name, blank)
-    cv2.waitKeyEx(1)
+class CloseWatch:
+    """Notices when the user closes a window with its own close button.
 
+    A window counts as closed only after it was seen open, because GTK builds
+    of OpenCV never report one as visible. On macOS a minimised window looks
+    just like a closed one, so there it never counts as closed.
+    """
 
-def _get_window_long(user32, hwnd: int, index: int) -> int:
-    getter = getattr(user32, "GetWindowLongPtrW", None) or user32.GetWindowLongW
-    return int(getter(hwnd, index))
+    def __init__(self, window_name: str):
+        self._window_name = window_name
+        self._seen_open = self._visible()
 
+    def _visible(self) -> bool:
+        try:
+            return cv2.getWindowProperty(self._window_name, cv2.WND_PROP_VISIBLE) > 0
+        except cv2.error:
+            return False
 
-def _set_window_long(user32, hwnd: int, index: int, value: int):
-    setter = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
-    setter(hwnd, index, value)
-
-
-def _disable_dwm_shadow(hwnd: int, dwmapi=None):
-    try:
-        dwmapi = dwmapi or ctypes.windll.dwmapi
-        policy = ctypes.c_int(DWMNCRP_DISABLED)
-        dwmapi.DwmSetWindowAttribute(
-            hwnd, DWMWA_NCRENDERING_POLICY,
-            ctypes.byref(policy), ctypes.sizeof(policy),
-        )
-    except Exception:
-        return
+    def closed(self) -> bool:
+        """Whether the window was open before and is gone now."""
+        if sys.platform == "darwin":
+            return False
+        visible = self._visible()
+        self._seen_open = self._seen_open or visible
+        return self._seen_open and not visible

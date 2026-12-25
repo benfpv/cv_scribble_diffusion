@@ -1,13 +1,50 @@
 """Input translation for the application.
 
-Maps raw OpenCV mouse and keyboard events into prompt-editor interactions,
-toolbar actions, and canvas strokes. The controller operates against an
-``app`` action sink so the translation lives in one place and the display loop
-stays thin.
+Turns raw OpenCV mouse and keyboard events into prompt edits, actions, and
+strokes. What each of those does is up to the ``app`` it is given.
 """
+import sys
+import time
+
 import cv2
 
-from cv_scribble_diffusion.app.state import GenState
+from cv_scribble_diffusion.app.keys import Key, decode_key
+from cv_scribble_diffusion.ui.palette import BRUSH_SIZE
+from cv_scribble_diffusion.ui.toolbar import QUALITY
+from cv_scribble_diffusion.utils.geometry import contains
+
+# No letter, digit, or space is a shortcut: someone who types a prompt without
+# clicking the field first would change the drawing.
+_KEY_ACTIONS = {
+    Key.ESCAPE: "exit",
+    Key.ENTER: "save",
+    Key.TAB: "mask",
+    Key.UNDO: "undo",
+    Key.REDO: "redo",
+    Key.VARY: "vary",
+    Key.STYLE: "style",
+    Key.NEW: "new",
+    Key.CLEAR: "clear",
+    Key.UP: "tool_before",
+    Key.DOWN: "tool_after",
+    Key.LEFT: "brush_dec",
+    Key.RIGHT: "brush_inc",
+}
+if sys.platform != "win32":
+    # OpenCV reports Cmd+Z on a Mac, and Ctrl+Z on some builds for Linux, as the
+    # letter alone. The two take each other back, so a typed one loses nothing.
+    _KEY_ACTIONS.update({"z": "undo", "y": "redo"})
+
+# These replace the picture or write a file, so they need a press of their own each time:
+# neither a key that is held nor the second half of a double-click counts.
+_DELIBERATE_ACTIONS = {"vary", "new", "clear", "save"}
+# A double-click would open these and close them again.
+_SLIDER_ACTIONS = {BRUSH_SIZE, QUALITY}
+_HELD_SECONDS = 1.2  # a held key is reported again within this time
+
+# Two presses make a double-click if they are this close to each other.
+_DOUBLE_CLICK_SECONDS = 0.5
+_DOUBLE_CLICK_DISTANCE = 4
 
 
 class InputController:
@@ -15,146 +52,115 @@ class InputController:
 
     def __init__(self, app):
         self.app = app
+        self._pressed = False
+        self._sliding = False
+        self._last_press = (float("-inf"), 0, 0)  # time, x, y
+        self._last_key = (float("-inf"), None)  # time, key
+        self._left_prompt = False  # whether that key did, so it does nothing else while held
 
     # -- keyboard -------------------------------------------------------------
 
-    def handle_keypress(self, key_code: int):
-        """Map keyboard input to toolbar-equivalent actions."""
-        app = self.app
-        if key_code < 0:
+    def handle_key(self, key_code: int):
+        """Handle a key code from OpenCV: a prompt edit or a shortcut."""
+        key = decode_key(key_code)
+        if key is None:
             return
-
-        # cv2.waitKeyEx returns a platform-specific code. The low byte covers
-        # ASCII/control keys across backends.
-        low_byte = key_code & 0xFF
-
-        if app.prompt.editing and app.prompt.handle_keypress(key_code, low_byte):
+        pressed_at, last_key = self._last_key
+        now = time.monotonic()
+        self._last_key = (now, key)
+        held = key == last_key and now - pressed_at < _HELD_SECONDS
+        action = _KEY_ACTIONS.get(key)
+        if self.app.prompt.editing:
+            self.app.prompt.handle_key(key)
+            self._left_prompt = not self.app.prompt.editing
             return
-
-        if low_byte == 27:  # Esc
-            app._request_exit(source="Keyboard")
+        self._left_prompt = self._left_prompt and held
+        if self._left_prompt or (held and action in _DELIBERATE_ACTIONS):
             return
-
-        if low_byte == 32:  # Space
-            app._clear_exit_confirmation()
-            if app._gen_state != GenState.RESETTING:
-                app._announce("Reset Canvas", source="Keyboard")
-                app.reset_canvas()
-            return
-        if low_byte in (13, 10):  # Enter
-            app._clear_exit_confirmation()
-            app._save_image()
-            return
-        if low_byte == 9:  # Tab
-            app._clear_exit_confirmation()
-            app.mask_visibility_toggle = not app.mask_visibility_toggle
-            state = "On" if app.mask_visibility_toggle else "Off"
-            app._announce(f"Toggle Mask Visibility [{state}]", source="Keyboard")
-            return
-
-        # Undo: support Ctrl+Z (26), plain z/Z, and u/U as fallback.
-        if low_byte in (26, ord("z"), ord("Z"), ord("u"), ord("U")):
-            app._clear_exit_confirmation()
-            app._undo_last_stroke()
-            return
-
-        # Arrow keys can vary by backend; support common forms.
-        if key_code in (2424832, 81):  # Left
-            app._clear_exit_confirmation()
-            app._adjust_brush_thickness(-1)
-            return
-        if key_code in (2555904, 83):  # Right
-            app._clear_exit_confirmation()
-            app._adjust_brush_thickness(1)
-            return
+        if action is not None:
+            self.app.perform(action, source="Keyboard")
+        elif isinstance(key, str) and self.app.ui.prompt_area is not None:
+            self.app.notify("To change the prompt, click on it first")
 
     # -- mouse ----------------------------------------------------------------
 
-    def handle_mouse(self, event, x, y, flags, param):
-        """OpenCV mouse callback: toolbar hits and canvas strokes."""
-        app = self.app
-        cfg = app.cfg
-        canvas = app.canvas
-        if event == cv2.EVENT_LBUTTONDBLCLK:
-            if app.ui.prompt_hit_test(x, y):
-                app._clear_exit_confirmation()
-                app.prompt.handle_double_click(x)
-                return
+    def handle_mouse(self, event, x, y, flags, _param):
+        """OpenCV mouse callback.
 
+        A double-click is reported in three ways: Windows and Qt send it instead
+        of the second press, GTK after that press, and macOS sends the press only.
+        """
+        self.app.mouse_at = (x, y)
         if event == cv2.EVENT_LBUTTONDOWN:
-            if app.ui.prompt_hit_test(x, y):
-                app._clear_exit_confirmation()
-                app.prompt.begin_pointer_edit(x)
-                return
-
-            if app.prompt.editing:
-                app.prompt.commit()
-
-            action = app.ui.hit_test(x, y)
-            if action == "exit":
-                app._request_exit(source="Toolbar")
-                return
-
-            app._clear_exit_confirmation()
-            if action == "reset":
-                if app._gen_state != GenState.RESETTING:
-                    app._announce("Reset Canvas", source="Toolbar")
-                    app.reset_canvas()
-                return
-            elif action == "mask":
-                app.mask_visibility_toggle = not app.mask_visibility_toggle
-                state = "On" if app.mask_visibility_toggle else "Off"
-                app._announce(f"Toggle Mask Visibility [{state}]", source="Toolbar")
-                return
-            elif action == "save":
-                app._save_image()
-                return
-            elif action == "undo":
-                app._undo_last_stroke()
-                return
-            elif action == "brush_dec":
-                app._adjust_brush_thickness(-1)
-                return
-            elif action == "brush_inc":
-                app._adjust_brush_thickness(1)
-                return
-            elif action == "steps_dec":
-                app._adjust_max_inference_steps(-2)
-                return
-            elif action == "steps_inc":
-                app._adjust_max_inference_steps(2)
-                return
-            elif action == "fps":
-                app._cycle_fps()
-                return
-
-            coords = app.ui.canvas_coords(x, y)
-            if coords is not None:
-                if not canvas.drawing:
-                    app._undo_stack.append(app._snapshot_state())
-                canvas.begin_stroke(*coords)
-                app._inference_steps = cfg.inference.min_inference_steps
-                app._state.transition(GenState.IDLE, GenState.READY)
+            self._press(x, y, double=self._is_double_click(x, y))
+        elif event == cv2.EVENT_LBUTTONDBLCLK:
+            if not self._pressed or self.app.ui.on_prompt(x, y):
+                self._press(x, y, double=True)
         elif event == cv2.EVENT_MOUSEMOVE:
-            if app.prompt.dragging:
-                app.prompt.update_selection_from_x(x)
-                return
-            if canvas.drawing:
-                coords = app.ui.canvas_coords(x, y)
-                if coords is not None:
-                    canvas.continue_stroke(*coords)
-                    app._inference_steps = cfg.inference.min_inference_steps
-                    app._state.transition(GenState.IDLE, GenState.READY)
-                else:
-                    # If the drag leaves the canvas, preserve the stroke and terminate it.
-                    canvas.end_stroke(canvas.prev_x, canvas.prev_y)
+            if flags & cv2.EVENT_FLAG_LBUTTON:
+                self._drag(x, y)
+            else:
+                self.app.button_help.point_at(self.app.ui.action_at(x, y))
+                # macOS does not report a button that is released outside the window.
+                self._let_go()
         elif event == cv2.EVENT_LBUTTONUP:
-            if app.prompt.dragging:
-                app.prompt.finish_selection_drag(x)
+            self._drag(x, y)
+            self._let_go()
+
+    def _is_double_click(self, x: int, y: int) -> bool:
+        pressed_at, last_x, last_y = self._last_press
+        return (time.monotonic() - pressed_at <= _DOUBLE_CLICK_SECONDS
+                and max(abs(x - last_x), abs(y - last_y)) <= _DOUBLE_CLICK_DISTANCE)
+
+    def _press(self, x: int, y: int, double: bool):
+        app = self.app
+        self._pressed = True
+        self._last_press = (time.monotonic(), x, y)
+        app.button_help.pressed()
+        action = app.ui.action_at(x, y)
+        if app.open_slider is not None:
+            if contains(app.ui.slider_area(app.open_slider), x, y):
+                app.disarm_exit()
+                self._sliding = True
+                app.slide_to(x)
                 return
-            coords = app.ui.canvas_coords(x, y)
-            if coords is not None:
-                canvas.end_stroke(*coords)
-            elif canvas.drawing:
-                # Mouse-up outside canvas should still finalize drawing state.
-                canvas.end_stroke(canvas.prev_x, canvas.prev_y)
+            if action != app.open_slider:  # its own button closes it as well
+                app.open_slider = None
+        if app.ui.on_prompt(x, y):
+            app.disarm_exit()
+            if double:
+                app.prompt.edit_all()
+            else:
+                app.prompt.begin_pointer_edit(x)
+            return
+        if app.prompt.editing:
+            app.prompt.commit()
+
+        if double and action in _DELIBERATE_ACTIONS | _SLIDER_ACTIONS:
+            return
+        if action is not None:
+            app.perform(action, source="Mouse")
+            return
+        app.disarm_exit()
+        if app.ui.on_canvas(x, y):
+            app.begin_stroke(*app.ui.canvas_position(x, y))
+
+    def _drag(self, x: int, y: int):
+        """The mouse is at another place while the button is held."""
+        app = self.app
+        if self._sliding:
+            app.slide_to(x)
+        elif app.prompt.dragging:
+            app.prompt.update_selection_from_x(x)
+        elif app.brush.drawing:
+            app.continue_stroke(*app.ui.canvas_position(x, y))
+            if not app.ui.on_canvas(x, y):
+                app.end_stroke()
+
+    def _let_go(self):
+        """The button is not held any more."""
+        app = self.app
+        self._pressed = self._sliding = False
+        app.prompt.end_selection_drag()
+        if app.brush.drawing:
+            app.end_stroke()

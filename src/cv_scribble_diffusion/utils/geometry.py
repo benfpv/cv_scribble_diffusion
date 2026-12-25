@@ -2,17 +2,24 @@
 
 from typing import Tuple
 
-
-Region = Tuple[int, int, int, int]
-ScaledBounds = Tuple[int, int, int, int]
+Region = Tuple[int, int, int, int]  # x1, y1, x2, y2; the last two are outside
 
 
-def present_bounds(region: Region, display_scale: Tuple[float, float]) -> ScaledBounds:
-    """Map an image-space rect to present-space pixel bounds.
+def contains(region: Region, x: int, y: int) -> bool:
+    """Whether a point is inside *region*."""
+    x1, y1, x2, y2 = region
+    return x1 <= x < x2 and y1 <= y < y2
 
-    ``display_scale`` is the ``(sx, sy)`` factor from image-space to
-    present-space (see :pyattr:`UIConfig.display_scale`).
-    """
-    cx1, cy1, cx2, cy2 = region
-    sx, sy = display_scale
-    return int(cx1 * sx), int(cy1 * sy), int(cx2 * sx), int(cy2 * sy)
+
+def overlap(one: Region, other: Region) -> bool:
+    """Whether two regions have a point in common."""
+    return (one[0] < other[2] and other[0] < one[2]
+            and one[1] < other[3] and other[1] < one[3])
+
+
+def scale_region(region: Region, from_size: Tuple[int, int], to_size: Tuple[int, int]) -> Region:
+    """Map *region* of a picture to the same part of the picture in another size."""
+    x1, y1, x2, y2 = region
+    (from_width, from_height), (to_width, to_height) = from_size, to_size
+    return (x1 * to_width // from_width, y1 * to_height // from_height,
+            x2 * to_width // from_width, y2 * to_height // from_height)

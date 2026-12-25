@@ -2,114 +2,179 @@
 
 import pytest
 
+from cv_scribble_diffusion.app.keys import Key
 from cv_scribble_diffusion.app.prompt_editor import PromptEditor
 
 
-def _identity_cursor_index(text, x, cursor, max_chars):
-    """Test cursor mapper: clamp the raw x as a character index."""
+def _character_at_x(text, _cursor, x):
+    """Cursor mapper for a font whose characters are one pixel wide."""
     return max(0, min(x, len(text)))
 
 
-def make_editor(initial="hello", max_chars=160, on_commit=None):
-    notices = []
-    editor = PromptEditor(
-        initial_prompt=initial,
-        max_chars=max_chars,
-        cursor_index_fn=_identity_cursor_index,
-        notify=lambda *a, **k: notices.append((a, k)),
-        on_commit=on_commit,
-    )
-    return editor, notices
+class Editor(PromptEditor):
+    """A PromptEditor that is being edited and records what it reports."""
+
+    def __init__(self, prompt="abcdef", cursor=None, max_chars=160):
+        self.notices = []
+        self.changes = []
+        super().__init__(
+            text=prompt,
+            max_chars=max_chars,
+            cursor_index_fn=_character_at_x,
+            notify=lambda message, **_kw: self.notices.append(message),
+            on_change=self.changes.append,
+        )
+        self.begin_edit(cursor)
+
+    @property
+    def draft(self):
+        return self.info().text
+
+    @property
+    def cursor(self):
+        return self.info().cursor
+
+    def press(self, *keys):
+        for key in keys:
+            self.handle_key(key)
+        return self
+
+    def select(self, start, end):
+        self.begin_pointer_edit(start)
+        self.update_selection_from_x(end)
+        self.end_selection_drag()
+        return self
 
 
-def test_initial_prompt_is_cleaned_and_committed():
-    editor, _ = make_editor("line\none caf\u00e9")
-    assert editor.committed() == "line one caf"
-    assert editor.editing is False
+# -- applying -------------------------------------------------------------------
+
+def test_initial_prompt_is_cleaned():
+    assert Editor("line\none caf\u00e9").text == "line one caf"
 
 
-def test_begin_edit_seeds_draft_from_committed():
-    editor, _ = make_editor("sky")
-    editor.begin_edit()
-    assert editor.editing is True
-    assert editor.draft == "sky"
-    assert editor.cursor == len("sky")
+def test_editing_starts_from_the_applied_prompt_at_its_end():
+    editor = Editor("sky")
+    assert (editor.editing, editor.draft, editor.cursor) == (True, "sky", 3)
 
 
-def test_insert_char_respects_max_chars():
-    editor, notices = make_editor("", max_chars=3)
-    editor.begin_edit(0)
-    for ch in "abcdef":
-        editor.insert_char(ch)
+def test_draft_is_not_applied_before_enter():
+    editor = Editor("sky").press("!")
+    assert editor.text == "sky"
+    editor.press(Key.ENTER)
+    assert editor.text == "sky!"
+    assert not editor.editing
+    assert editor.changes == ["sky!"]
+
+
+def test_unchanged_prompt_is_not_reported():
+    assert Editor("same").press(Key.ENTER).changes == []
+
+
+def test_escape_discards_the_draft():
+    editor = Editor("keep").press("x", Key.ESCAPE)
+    assert (editor.text, editor.draft) == ("keep", "keep")
+    assert not editor.editing
+    assert editor.changes == []
+
+
+# -- moving and deleting ------------------------------------------------------
+
+@pytest.mark.parametrize("keys, cursor", [
+    ([Key.LEFT], 2),
+    ([Key.RIGHT], 4),
+    ([Key.HOME], 0),
+    ([Key.END], 6),
+    ([Key.HOME, Key.LEFT], 0),
+    ([Key.END, Key.RIGHT], 6),
+])
+def test_keys_move_the_cursor_within_the_text(keys, cursor):
+    assert Editor(cursor=3).press(*keys).cursor == cursor
+
+
+@pytest.mark.parametrize("cursor, key, draft", [
+    (3, Key.BACKSPACE, "abdef"),
+    (0, Key.BACKSPACE, "abcdef"),
+    (3, Key.DELETE, "abcef"),
+    (6, Key.DELETE, "abcdef"),
+])
+def test_deleting_one_character(cursor, key, draft):
+    assert Editor(cursor=cursor).press(key).draft == draft
+
+
+def test_typing_inserts_at_the_cursor():
+    editor = Editor(cursor=3).press("X", "Y")
+    assert (editor.draft, editor.cursor) == ("abcXYdef", 5)
+
+
+def test_keys_without_a_meaning_are_ignored():
+    editor = Editor().press(Key.TAB, Key.UNDO)
+    assert editor.draft == "abcdef"
+    assert editor.editing
+
+
+# -- selecting ----------------------------------------------------------------
+
+def test_select_all():
+    assert Editor().press(Key.SELECT_ALL).selection_bounds() == (0, 6)
+
+
+@pytest.mark.parametrize("start, end", [(1, 4), (4, 1)])
+@pytest.mark.parametrize("key, draft, cursor", [
+    (Key.BACKSPACE, "aef", 1),
+    (Key.DELETE, "aef", 1),
+    ("x", "axef", 2),
+])
+def test_keys_replace_the_selection(start, end, key, draft, cursor):
+    editor = Editor().select(start, end).press(key)
+    assert (editor.draft, editor.cursor) == (draft, cursor)
+    assert editor.selection_bounds() is None
+
+
+@pytest.mark.parametrize("key, cursor", [(Key.LEFT, 1), (Key.RIGHT, 4)])
+def test_arrows_leave_the_selection_at_its_edge(key, cursor):
+    editor = Editor().select(1, 4).press(key)
+    assert editor.cursor == cursor
+    assert editor.selection_bounds() is None
+
+
+def test_click_without_dragging_selects_nothing():
+    editor = Editor().select(3, 3)
+    assert editor.cursor == 3
+    assert editor.selection_bounds() is None
+
+
+# -- length limit -------------------------------------------------------------
+
+def test_text_beyond_the_limit_is_refused_with_a_notice():
+    editor = Editor("", max_chars=3).press(*"abcdef")
     assert editor.draft == "abc"
-    assert any("limit reached" in a[0] for a, _ in notices)
+    assert any("limit reached" in notice for notice in editor.notices)
 
 
-def test_commit_returns_changed_and_invokes_callback():
-    committed = []
-    editor, _ = make_editor("old", on_commit=lambda changed, text: committed.append((changed, text)))
-    editor.begin_edit(0)
-    editor.draft = "new"
-    editor.cursor = 3
-    changed = editor.commit()
-    assert changed is True
-    assert editor.committed() == "new"
-    assert committed == [(True, "new")]
+def test_selection_can_be_replaced_at_the_limit():
+    editor = Editor("abc", max_chars=3).select(2, 3).press("x")
+    assert editor.draft == "abx"
 
 
-def test_commit_unchanged_reports_false():
-    editor, _ = make_editor("same")
-    editor.begin_edit()
-    changed = editor.commit()
-    assert changed is False
+def test_longer_text_is_cut_to_what_fits():
+    editor = Editor("ab", max_chars=4)
+    editor.insert_text("cdef")
+    assert editor.draft == "abcd"
 
 
-def test_cancel_restores_committed_prompt():
-    editor, _ = make_editor("keep")
-    editor.begin_edit(0)
-    editor.draft = "discard"
-    editor.cancel()
-    assert editor.committed() == "keep"
-    assert editor.editing is False
+# -- what the field shows -------------------------------------------------------
+
+def test_info_describes_the_edit():
+    info = Editor("abc").press(Key.SELECT_ALL).info()
+    assert (info.text, info.editing, info.cursor, info.selection) == ("abc", True, 3, (0, 3))
 
 
-def test_select_all_and_delete_selection():
-    editor, _ = make_editor("abcdef")
-    editor.begin_edit()
-    editor.select_all()
-    assert editor.selection_bounds() == (0, 6)
-    editor.handle_keypress(8, 8)  # Backspace deletes selection
-    assert editor.draft == ""
-
-
-def test_handle_keypress_enter_commits():
-    editor, _ = make_editor("a")
-    editor.begin_edit(1)
-    editor.insert_char("b")
-    editor.handle_keypress(13, 13)
-    assert editor.committed() == "ab"
-    assert editor.editing is False
-
-
-def test_info_returns_none_when_box_hidden():
-    editor, _ = make_editor("x")
-    assert editor.info(show_box=False) is None
-
-
-def test_info_reports_editing_state():
-    editor, _ = make_editor("x")
-    editor.begin_edit(0)
-    editor.select_all()
-    info = editor.info(show_box=True)
-    assert info is not None
-    assert info.editing is True
-    assert info.selection_start == 0
-    assert info.selection_end == 1
-
-
-def test_committed_is_thread_safe_accessor():
-    editor, _ = make_editor("seed")
-    # Editing the draft must not change the committed value until commit.
-    editor.begin_edit(0)
-    editor.draft = "draft only"
-    assert editor.committed() == "seed"
+def test_cursor_blinks_only_while_editing(monkeypatch):
+    now = iter([0.0, 0.5, 0.0])
+    monkeypatch.setattr("cv_scribble_diffusion.app.prompt_editor.time.monotonic",
+                        lambda: next(now))
+    editor = Editor()
+    assert editor.info().cursor_visible
+    assert not editor.info().cursor_visible
+    editor.press(Key.ENTER)
+    assert not editor.info().cursor_visible

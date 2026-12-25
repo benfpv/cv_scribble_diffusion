@@ -1,8 +1,7 @@
-"""Pure-function helpers for the diffusion generation cycle.
+"""Pure helpers that prepare the inputs of one generation cycle.
 
-Extracted from ``App.async_diffusion`` to keep the gen thread thin and to make
-the crop / mask / dist-map decisions independently testable. No threading,
-no model loading, no global state.
+The crop and mask decisions live here so they can be tested on their own. No
+threading, no model loading, no global state.
 """
 
 from dataclasses import dataclass
@@ -12,192 +11,148 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from cv_scribble_diffusion.config import SIZE_MULTIPLE, InferenceConfig, Size
+from cv_scribble_diffusion.generation.drawing import Areas, Drawing
 from cv_scribble_diffusion.utils.colorspace import gray_to_rgb
-from cv_scribble_diffusion.utils.geometry import present_bounds as _present_bounds
-from cv_scribble_diffusion.config import InferenceConfig, UIConfig
+from cv_scribble_diffusion.utils.geometry import Region
+from cv_scribble_diffusion.utils.strokes import resize_strokes, spread_colours, widen
 
 
-CropRegion = Tuple[int, int, int, int]
-PresentBounds = Tuple[int, int, int, int]
+def _aligned_span(start: int, end: int, limit: int) -> Tuple[int, int]:
+    """Widen ``start..end`` to where the latents of the canvas begin and end.
+
+    *limit*, the size of the canvas, is such a place itself.
+    """
+    start, end = max(0, start), min(limit, end)
+    return start // SIZE_MULTIPLE * SIZE_MULTIPLE, -(-end // SIZE_MULTIPLE) * SIZE_MULTIPLE
+
+
+def crop_around(strokes: np.ndarray, painted: np.ndarray, cfg: InferenceConfig
+                ) -> Optional[Region]:
+    """The part of the picture worth generating, or None for all of it.
+
+    A crop around the *strokes* and all that is to be *painted* is faster and
+    sharper than the whole picture, but only if it is clearly smaller, and the
+    models need some room to work with.
+    """
+    left, top, right, bottom = _edges(strokes)
+    pad = cfg.crop_pad
+    left, top, right, bottom = left - pad, top - pad, right + pad, bottom + pad
+    if painted.any():
+        others = _edges(painted)
+        left, top = min(left, others[0]), min(top, others[1])
+        right, bottom = max(right, others[2]), max(bottom, others[3])
+    full_height, full_width = strokes.shape
+    x1, x2 = _aligned_span(left, right, full_width)
+    y1, y2 = _aligned_span(top, bottom, full_height)
+
+    if min(x2 - x1, y2 - y1) < cfg.crop_min_dim:
+        return None
+    if (x2 - x1) * (y2 - y1) >= cfg.crop_area_threshold * full_width * full_height:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _edges(mask: np.ndarray) -> Region:
+    """The smallest region with everything that is set in *mask*."""
+    x, y, width, height = cv2.boundingRect(mask)
+    return x, y, x + width, y + height
+
+
+def new_strokes(drawing: Drawing) -> np.ndarray:
+    """Mask of what was drawn since the picture was generated."""
+    return cv2.subtract(drawing.strokes, drawing.generated_strokes)
+
+
+def cut(mask: np.ndarray, region: Optional[Region]) -> np.ndarray:
+    """The part of *mask* inside *region*, or all of it if None."""
+    if region is None:
+        return mask
+    x1, y1, x2, y2 = region
+    return mask[y1:y2, x1:x2]
+
+
+def _binary(mask: np.ndarray) -> np.ndarray:
+    """White where *mask* is set, black elsewhere."""
+    return np.where(mask > 0, np.uint8(255), np.uint8(0))
 
 
 @dataclass(frozen=True)
-class CropPlan:
-    """Outcome of the crop decision for one generation cycle.
+class CanvasNoise:
+    """The noise a picture is made of, for one region of the canvas.
 
-    ``use_crop`` is False when the bounding box is too large or too small;
-    in that case ``region`` is the full-image rect and the caller should run
-    the resized full-frame branch instead of the crop branch.
+    It decides what the models see in the strokes. Because it belongs to the
+    canvas, a place keeps its noise whatever part and size is generated, and so
+    a better picture resembles the one before.
     """
 
-    use_crop: bool
-    region: CropRegion  # (x1, y1, x2, y2) in image-space pixels
+    seed: int
+    canvas_size: Size
+    region: Region
 
-
-def decide_crop(
-    mask_gray: np.ndarray,
-    image_size: Tuple[int, int],
-    crop_pad: int,
-    crop_alignment: int,
-    crop_area_threshold: float,
-    crop_min_dim: int,
-) -> Optional[CropPlan]:
-    """Decide whether to inpaint a crop region or the full frame.
-
-    Returns ``None`` when the mask is entirely empty (no work to do).
-    Returns a ``CropPlan`` otherwise; ``use_crop`` indicates whether the
-    crop is small enough and large enough to be worth running.
-    """
-    nonzero = cv2.findNonZero(mask_gray)
-    if nonzero is None:
-        return None
-
-    bx, by, bw, bh = cv2.boundingRect(nonzero)
-    rx1 = max(0, bx - crop_pad)
-    ry1 = max(0, by - crop_pad)
-    rx2 = min(image_size[0], bx + bw + crop_pad)
-    ry2 = min(image_size[1], by + bh + crop_pad)
-    rw = (rx2 - rx1) // crop_alignment * crop_alignment
-    rh = (ry2 - ry1) // crop_alignment * crop_alignment
-    rx2 = rx1 + rw
-    ry2 = ry1 + rh
-
-    full_area = image_size[0] * image_size[1]
-    use_crop = (
-        rw * rh < int(crop_area_threshold * full_area)
-        and rw >= crop_min_dim
-        and rh >= crop_min_dim
-    )
-    if use_crop:
-        return CropPlan(use_crop=True, region=(rx1, ry1, rx2, ry2))
-    return CropPlan(use_crop=False, region=(0, 0, image_size[0], image_size[1]))
-
-
-def make_dilation_kernel(mask_dilate: int) -> np.ndarray:
-    """Elliptical structuring element used to dilate the stroke mask."""
-    dil = mask_dilate * 2 + 1
-    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil, dil))
-
-
-def make_control_image(mask_gray: np.ndarray) -> Image.Image:
-    """Build the binary scribble control image consumed by ControlNet."""
-    control_np = np.where(mask_gray > 0, np.uint8(255), np.uint8(0))
-    return Image.fromarray(gray_to_rgb(control_np))
-
-
-def present_bounds(region: CropRegion, ui: UIConfig) -> PresentBounds:
-    """Map an image-space crop to present-space pixel bounds."""
-    return _present_bounds(region, ui.display_scale)
+    def values(self, channels: int, size: Size) -> np.ndarray:
+        """float32 noise (channels, h, w) for latents of a picture of *size*."""
+        width, height = (side // SIZE_MULTIPLE for side in self.canvas_size)
+        canvas = np.random.default_rng(self.seed).standard_normal(
+            (channels, height, width), dtype=np.float32)
+        x1, y1, x2, y2 = (side // SIZE_MULTIPLE for side in self.region)
+        # For a smaller picture some values are left out; mixing them would weaken the noise.
+        columns, rows = (
+            start + np.arange(wanted // SIZE_MULTIPLE) * (end - start) // (wanted // SIZE_MULTIPLE)
+            for start, end, wanted in ((x1, x2, size[0]), (y1, y2, size[1])))
+        return canvas[:, rows[:, None], columns]
 
 
 @dataclass(frozen=True)
-class DistMapInputs:
-    """Inputs needed to build a per-cycle reveal distance map.
-
-    ``None`` from :func:`compute_dist_map_inputs` means there are no newly added
-    strokes vs the previous generation, so the caller should skip the dist map
-    and use a global crossfade reveal instead.
-    """
-
-    delta_mask: np.ndarray         # uint8 (H, W) — newly added stroke pixels
-    delta_dilated: np.ndarray      # uint8 (H, W) — dilated delta mask
-    out_size: Tuple[int, int]      # (W, H) target size for the dist map
-    cx: int
-    cy: int
-
-
-def compute_dist_map_inputs(
-    mask_gray: np.ndarray,
-    prev_gen_mask: np.ndarray,
-    plan: CropPlan,
-    ui: UIConfig,
-    kernel: np.ndarray,
-) -> Optional[DistMapInputs]:
-    """Compute the inputs for ``Animator.make_dist_map`` for this cycle.
-
-    Returns ``None`` when there is no delta vs the previous generation, in
-    which case the caller should treat this as a refinement pass.
-    """
-    if plan.use_crop:
-        cx1, cy1, cx2, cy2 = plan.region
-        cw, ch = cx2 - cx1, cy2 - cy1
-        stroke_crop = mask_gray[cy1:cy2, cx1:cx2]
-        delta = cv2.subtract(stroke_crop, prev_gen_mask[cy1:cy2, cx1:cx2])
-        if int(cv2.countNonZero(delta)) == 0:
-            return None
-        px1, py1, px2, py2 = present_bounds(plan.region, ui)
-        return DistMapInputs(
-            delta_mask=delta,
-            delta_dilated=cv2.dilate(delta, kernel),
-            out_size=(px2 - px1, py2 - py1),
-            cx=cw // 2,
-            cy=ch // 2,
-        )
-
-    delta = cv2.subtract(mask_gray, prev_gen_mask)
-    if int(cv2.countNonZero(delta)) == 0:
-        return None
-    h_f, w_f = mask_gray.shape
-    return DistMapInputs(
-        delta_mask=delta,
-        delta_dilated=cv2.dilate(delta, kernel),
-        out_size=ui.present_size,
-        cx=w_f // 2,
-        cy=h_f // 2,
-    )
-
-
-@dataclass
 class InpaintInputs:
-    """Tensor-free inputs handed to :meth:`DiffusionPipeline.run_inpaint`."""
+    """What one run of the models starts from. The images all have the same size."""
 
-    init_image: Image.Image
-    inpaint_mask: Image.Image
-    control_image: Image.Image
-    width: int
-    height: int
+    init_image: Image.Image     # the picture so far
+    inpaint_mask: Image.Image   # white where it may change
+    control_image: Image.Image  # the strokes, white on black
+    noise: CanvasNoise
+    # RGBA, the colour each place is to have; alpha is 0 where the models choose it.
+    # None if they choose it everywhere.
+    colours: Optional[Image.Image] = None
+
+    @property
+    def size(self) -> Size:
+        return self.init_image.size
 
 
-def build_inpaint_inputs(
-    canvas_image: Image.Image,
-    mask_gray: np.ndarray,
-    control_pil: Image.Image,
-    plan: CropPlan,
-    kernel: np.ndarray,
-    image_sizes_ramp_size: Optional[Tuple[int, int]] = None,
-) -> InpaintInputs:
-    """Build the per-branch (crop vs full) inpaint inputs.
+def build_inpaint_inputs(drawing: Drawing, areas: Areas, region: Optional[Region],
+                         full_size: Size, reach: int) -> InpaintInputs:
+    """Prepare *region* at its own size, or if None the whole picture at *full_size*.
 
-    For ``plan.use_crop`` the crop is taken from canvas/control directly and
-    the dilated stroke mask is preserved at native resolution.
-    For the full-frame branch ``image_sizes_ramp_size`` is required: the
-    canvas, control, and dilated mask are all resized to that target size.
+    The colour of a stroke counts up to *reach* pixels around it.
     """
-    if plan.use_crop:
-        cx1, cy1, cx2, cy2 = plan.region
-        cw, ch = cx2 - cx1, cy2 - cy1
-        stroke_crop = mask_gray[cy1:cy2, cx1:cx2]
-        dil_crop = cv2.dilate(stroke_crop, kernel)
-        inpaint_mask = Image.fromarray(np.where(dil_crop > 0, np.uint8(255), np.uint8(0)))
-        return InpaintInputs(
-            init_image=canvas_image.crop(plan.region),
-            inpaint_mask=inpaint_mask,
-            control_image=control_pil.crop(plan.region),
-            width=cw,
-            height=ch,
-        )
-
-    if image_sizes_ramp_size is None:
-        raise ValueError("image_sizes_ramp_size is required for full-frame inpaint inputs")
-    dilated_full = cv2.dilate(mask_gray, kernel)
-    inpaint_mask = Image.fromarray(cv2.resize(
-        np.where(dilated_full > 0, np.uint8(255), np.uint8(0)),
-        image_sizes_ramp_size, interpolation=cv2.INTER_NEAREST,
-    ))
+    base, area = drawing.base, areas.painted
+    if areas.emptied.any():
+        base = base.copy()
+        base.paste((0, 0, 0), mask=Image.fromarray(areas.emptied))
+    colours = _wanted_colours(drawing, cv2.min(area, widen(drawing.strokes, reach)))
+    if region is not None:
+        strokes, area = cut(drawing.strokes, region), cut(area, region)
+        init_image, colours = base.crop(region), colours and colours.crop(region)
+    else:
+        strokes = resize_strokes(drawing.strokes, full_size)
+        area = resize_strokes(area, full_size)
+        init_image = base.resize(full_size)
+        colours = colours and colours.resize(full_size, Image.Resampling.NEAREST)
+    canvas_size = drawing.base.size
     return InpaintInputs(
-        init_image=canvas_image.resize(image_sizes_ramp_size),
-        inpaint_mask=inpaint_mask,
-        control_image=control_pil.resize(image_sizes_ramp_size, Image.NEAREST),
-        width=image_sizes_ramp_size[0],
-        height=image_sizes_ramp_size[1],
+        init_image=init_image,
+        inpaint_mask=Image.fromarray(_binary(area)),
+        control_image=Image.fromarray(gray_to_rgb(_binary(strokes))),
+        noise=CanvasNoise(drawing.seed, canvas_size, region or (0, 0, *canvas_size)),
+        colours=colours,
     )
+
+
+def _wanted_colours(drawing: Drawing, area: np.ndarray) -> Optional[Image.Image]:
+    """The colours of the strokes, spread over the part of *area* that is closest to them."""
+    if not np.any(cv2.min(drawing.colours[:, :, 3], area)):
+        return None
+    colours = spread_colours(drawing.colours, drawing.strokes)
+    colours[:, :, 3] = cv2.min(colours[:, :, 3], area)
+    return Image.fromarray(colours)

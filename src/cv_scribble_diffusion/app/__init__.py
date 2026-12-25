@@ -1,5 +1,1 @@
-"""Application orchestration package."""
-
-from cv_scribble_diffusion.app.app import App, GenState
-
-__all__ = ["App", "GenState"]
+"""The application: connects the window and the engine, and starts them."""

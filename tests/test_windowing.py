@@ -1,131 +1,226 @@
-"""Tests for native OpenCV window management helpers."""
+"""Tests for how the window fits the screen, and for noticing that it was closed."""
+
+import ctypes
 
 import cv2
+import pytest
 
 from cv_scribble_diffusion.ui import windowing
+from cv_scribble_diffusion.ui.windowing import Screen
 
 
 class _FakeUser32:
-    def __init__(self, hwnd=1234):
-        self.hwnd = hwnd
-        self.styles = []
-        self.positions = []
-        self.metrics = {0: 1920, 1: 1080}
-        self.ex_style = windowing.WS_EX_WINDOWEDGE | windowing.WS_EX_CLIENTEDGE | 0x40
+    """A screen of 1920x1080 with a taskbar at the bottom, as Windows describes it."""
 
-    def FindWindowW(self, _class_name, window_name):
-        self.window_name = window_name
-        return self.hwnd
+    metrics = {4: 23, 32: 4, 33: 4, 92: 4}
+
+    def __init__(self, dpi=96, knows_area=True):
+        self.dpi = dpi
+        self.knows_area = knows_area
+        self.calls = []
+
+    def SetProcessDPIAware(self):
+        self.calls.append("aware")
+
+    def SystemParametersInfoW(self, what, _param, area, _flags):
+        assert what == 0x30
+        self.calls.append("area")
+        rect = area._obj
+        rect.left, rect.top, rect.right, rect.bottom = 0, 0, 1920, 1040
+        return int(self.knows_area)
 
     def GetSystemMetrics(self, index):
         return self.metrics[index]
 
-    def GetWindowLongPtrW(self, hwnd, index):
-        assert hwnd == self.hwnd
-        assert index == windowing.GWL_EXSTYLE
-        return self.ex_style
-
-    def SetWindowLongPtrW(self, hwnd, index, value):
-        assert hwnd == self.hwnd
-        self.styles.append((index, value))
-
-    def SetWindowPos(self, hwnd, insert_after, x, y, width, height, flags):
-        assert hwnd == self.hwnd
-        self.positions.append((insert_after, x, y, width, height, flags))
+    def GetDpiForSystem(self):
+        return self.dpi
 
 
-class _FakeDwmApi:
-    def __init__(self):
-        self.calls = []
-
-    def DwmSetWindowAttribute(self, hwnd, attr, _policy, size):
-        self.calls.append((hwnd, attr, size))
+@pytest.mark.parametrize("dpi, scale", [(96, 1.0), (144, 1.5), (192, 2.0)])
+def test_screen_is_read_without_taskbar_and_frame(dpi, scale):
+    screen = windowing.read_screen(_FakeUser32(dpi))
+    assert screen == Screen(0, 0, 1920, 1040, frame=(16, 39), scale=scale)
 
 
-def test_center_position_never_negative():
-    assert windowing.center_position((500, 300), (1920, 1080)) == (710, 390)
-    assert windowing.center_position((2000, 1200), (1920, 1080)) == (0, 0)
+def test_windows_is_told_first_not_to_stretch_the_window():
+    user32 = _FakeUser32()
+    windowing.read_screen(user32)
+    assert user32.calls == ["aware", "area"]
 
 
-def test_screen_size_uses_win32_metrics():
-    assert windowing.screen_size(_FakeUser32()) == (1920, 1080)
+def test_other_systems_do_not_tell_their_screen(monkeypatch):
+    monkeypatch.delattr(windowing.ctypes, "windll", raising=False)
+    assert windowing.read_screen() is None
+    assert windowing.read_screen(_FakeUser32(knows_area=False)) is None
 
 
-def test_center_window_moves_to_center(monkeypatch):
-    moved = {}
-    monkeypatch.setattr(windowing, "screen_size", lambda: (1000, 800))
-    monkeypatch.setattr(windowing.cv2, "moveWindow", lambda name, x, y: moved.update(name=name, x=x, y=y))
-
-    assert windowing.center_window("Scribble Diffusion", (400, 300)) == (300, 250)
-    assert moved == {"name": "Scribble Diffusion", "x": 300, "y": 250}
-
-
-def test_center_window_handles_backend_move_errors(monkeypatch):
-    monkeypatch.setattr(windowing, "screen_size", lambda: (1000, 800))
-
-    def fail_move(*_args):
-        raise cv2.error("move failed")
-
-    monkeypatch.setattr(windowing.cv2, "moveWindow", fail_move)
-    assert windowing.center_window("Scribble Diffusion", (400, 300)) is None
+@pytest.mark.skipif(not hasattr(ctypes, "windll"), reason="only Windows has it")
+def test_windows_has_everything_that_is_asked_for():
+    for name in ("SetProcessDPIAware", "SystemParametersInfoW", "GetSystemMetrics",
+                 "GetDpiForSystem", "FindWindowW", "FindWindowExW", "GetCursorPos",
+                 "WindowFromPoint"):
+        assert getattr(ctypes.windll.user32, name)
 
 
-def test_apply_borderless_window_sets_popup_style_and_size(monkeypatch):
-    fake_user32 = _FakeUser32()
-    fake_dwmapi = _FakeDwmApi()
-    shown = {}
-    monkeypatch.setattr(windowing.cv2, "imshow", lambda name, frame: shown.update(name=name, shape=frame.shape))
-    monkeypatch.setattr(windowing.cv2, "waitKeyEx", lambda _delay: -1)
-
-    applied = windowing.apply_borderless_window(
-        "Scribble Diffusion", (568, 638), user32=fake_user32, dwmapi=fake_dwmapi,
-    )
-
-    assert applied is True
-    assert shown == {"name": "Scribble Diffusion", "shape": (638, 568, 3)}
-    assert (windowing.GWL_STYLE, windowing.WS_POPUP | windowing.WS_VISIBLE) in fake_user32.styles
-    assert (windowing.GWL_EXSTYLE, 0x40) in fake_user32.styles
-    assert fake_user32.positions == [(
-        None, 0, 0, 568, 638,
-        windowing.SWP_NOMOVE | windowing.SWP_NOZORDER | windowing.SWP_FRAMECHANGED,
-    )]
-    assert fake_dwmapi.calls[0][0] == fake_user32.hwnd
-    assert fake_dwmapi.calls[0][1] == windowing.DWMWA_NCRENDERING_POLICY
+def _screen(width, height, scale=1.0, **place):
+    return Screen(place.get("left", 0), place.get("top", 0), width, height, (16, 39), scale)
 
 
-def test_apply_borderless_window_returns_false_without_hwnd(monkeypatch):
-    fake_user32 = _FakeUser32(hwnd=0)
-    monkeypatch.setattr(windowing.cv2, "imshow", lambda *_args: None)
-    monkeypatch.setattr(windowing.cv2, "waitKeyEx", lambda _delay: -1)
+@pytest.mark.parametrize("screen, wanted, scale", [
+    (_screen(1920, 1040), 0.0, 1.0),
+    (_screen(3840, 2080, 2.0), 0.0, 2.0),       # as the screen is set
+    (_screen(3840, 2080, 2.0), 1.25, 1.25),     # as the settings say
+    (_screen(1366, 639, 1.25), 0.0, 1.0),       # as large as it fits
+    (_screen(1366, 639), 3.0, 1.0),
+    (_screen(516, 2000), 0.0, 500 / 568),
+    (_screen(200, 200), 0.0, 0.5),              # but never too small to read
+    (None, 0.0, 1.0),
+    (None, 1.5, 1.5),
+])
+def test_scale_follows_the_screen_and_fits_it(screen, wanted, scale):
+    assert windowing.fitting_scale((568, 600), screen, wanted) == pytest.approx(scale)
 
-    assert windowing.apply_borderless_window("Missing", (568, 638), user32=fake_user32) is False
 
-
-def test_create_app_window_uses_borderless_then_centers(monkeypatch):
-    calls = []
-    monkeypatch.setattr(windowing.cv2, "namedWindow", lambda name, flag: calls.append(("named", name, flag)))
+@pytest.fixture
+def calls(monkeypatch):
+    """What OpenCV is asked for, in order."""
+    steps = []
+    monkeypatch.setattr(cv2, "namedWindow", lambda name, flags: steps.append((name, flags)))
+    monkeypatch.setattr(cv2, "moveWindow", lambda name, x, y: steps.append((name, x, y)))
     monkeypatch.setattr(
-        windowing, "apply_borderless_window",
-        lambda name, size: calls.append(("borderless", name, size)) or True,
-    )
-    monkeypatch.setattr(windowing, "center_window", lambda name, size: calls.append(("center", name, size)))
-
-    assert windowing.create_app_window("Scribble Diffusion", (568, 638), borderless=True) is True
-    assert calls == [
-        ("named", "Scribble Diffusion", cv2.WINDOW_AUTOSIZE),
-        ("borderless", "Scribble Diffusion", (568, 638)),
-        ("center", "Scribble Diffusion", (568, 638)),
-    ]
+        windowing, "_remove_maximize_button", lambda name: steps.append((name, "no maximising")))
+    monkeypatch.setattr(
+        windowing, "_colour_title_bar", lambda name, colour: steps.append((name, colour)))
+    return steps
 
 
-def test_create_app_window_can_skip_borderless(monkeypatch):
-    calls = []
-    monkeypatch.setattr(windowing.cv2, "namedWindow", lambda name, flag: calls.append(("named", name, flag)))
-    monkeypatch.setattr(windowing, "apply_borderless_window", lambda *_args: calls.append(("borderless",)))
-    monkeypatch.setattr(windowing, "center_window", lambda name, size: calls.append(("center", name, size)))
+PLAIN = cv2.WINDOW_AUTOSIZE | cv2.WINDOW_GUI_NORMAL
 
-    assert windowing.create_app_window("Scribble Diffusion", (568, 638), borderless=False) is False
-    assert calls == [
-        ("named", "Scribble Diffusion", cv2.WINDOW_AUTOSIZE),
-        ("center", "Scribble Diffusion", (568, 638)),
-    ]
+
+@pytest.mark.parametrize("screen, place", [
+    (_screen(1000, 839), (292, 250)),
+    (_screen(1000, 839, left=60, top=40), (352, 290)),  # beside a taskbar on the left
+    (_screen(300, 200), (0, 0)),                        # the title bar stays reachable
+])
+def test_window_opens_in_the_middle_of_the_screen(calls, screen, place):
+    windowing.open_window("Scribble Diffusion", (400, 300), screen, (14, 11, 11))
+    assert calls == [("Scribble Diffusion", PLAIN), ("Scribble Diffusion", "no maximising"),
+                     ("Scribble Diffusion", (14, 11, 11)), ("Scribble Diffusion", *place)]
+
+
+def test_system_places_the_window_on_an_unknown_screen(calls):
+    windowing.open_window("Scribble Diffusion", (400, 300), None, (14, 11, 11))
+    assert calls == [("Scribble Diffusion", PLAIN)]
+
+
+@pytest.mark.parametrize("window", [1234, 0])
+def test_only_the_maximize_button_is_removed(window):
+    """And nothing at all is changed if the window cannot be found."""
+    changed = []
+
+    class User32:
+        def FindWindowW(self, _kind, name):
+            assert name == "Scribble Diffusion"
+            return window
+
+        def GetWindowLongW(self, _window, _index):
+            return 0x14CB0000
+
+        def SetWindowLongW(self, window, index, style):
+            changed.append((window.value, index, style))
+
+        def SetWindowPos(self, window, *_place):
+            changed.append(window.value)
+
+    windowing._remove_maximize_button("Scribble Diffusion", User32())
+    assert changed == ([(1234, -16, 0x14CA0000), 1234] if window else [])
+
+
+@pytest.mark.parametrize("window, colour, told", [
+    (1234, (14, 11, 11), {20: 1, 35: 0x0E0B0B}),   # dark, and blue above green above red
+    (1234, (228, 238, 243), {20: 0, 35: 0xE4EEF3}),
+    (0, (14, 11, 11), {}),
+])
+def test_title_bar_gets_the_colour_of_the_window(window, colour, told):
+    values = {}
+
+    class User32:
+        def FindWindowW(self, _kind, name):
+            assert name == "Scribble Diffusion"
+            return window
+
+    class Dwmapi:
+        def DwmSetWindowAttribute(self, window, attribute, value, size):
+            assert window.value == 1234 and size == 4
+            values[attribute] = value._obj.value
+            return -1  # an old version of Windows, which does not know it
+
+    windowing._colour_title_bar("Scribble Diffusion", colour, User32(), Dwmapi())
+    assert values == told
+
+
+# -- the mouse ------------------------------------------------------------------
+
+@pytest.mark.parametrize("under_the_mouse, window, content, knows, left", [
+    (77, 12, 77, True, False),
+    (12, 12, 77, True, True),   # the title bar, which is not the content
+    (0, 12, 77, True, True),
+    (12, 0, 77, True, False),   # no such window: better not to claim anything
+    (12, 12, 0, True, False),
+    (12, 12, 77, False, False),
+])
+def test_mouse_that_left_the_content_is_noticed(under_the_mouse, window, content, knows, left):
+    class User32:
+        def FindWindowW(self, _kind, name):
+            assert name == "Scribble Diffusion"
+            return window
+
+        def FindWindowExW(self, inside, *_others):
+            return content if inside.value == 12 else 500  # any window on the desktop
+
+        def GetCursorPos(self, place):
+            place._obj.x, place._obj.y = 300, 200
+            return knows
+
+        def WindowFromPoint(self, place):
+            assert (place.x, place.y) == (300, 200)
+            return under_the_mouse
+
+    assert windowing.mouse_left("Scribble Diffusion", User32()) is left
+
+
+# -- closing ------------------------------------------------------------------
+
+def _closed_after(monkeypatch, reports, platform="linux"):
+    """What CloseWatch says as OpenCV reports the window's visibility, one by one."""
+    values = iter(reports)
+
+    def report(_name, prop):
+        assert prop == cv2.WND_PROP_VISIBLE
+        value = next(values)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(windowing.sys, "platform", platform)
+    monkeypatch.setattr(windowing.cv2, "getWindowProperty", report)
+    watch = windowing.CloseWatch("Scribble Diffusion")
+    return [watch.closed() for _ in reports[1:]]  # the first is read at the start
+
+
+@pytest.mark.parametrize("gone", [0.0, -1.0, cv2.error("no such window")])
+def test_window_is_closed_once_it_was_open_and_is_gone(monkeypatch, gone):
+    assert _closed_after(monkeypatch, [0.0, 0.0, 1.0, 1.0, gone]) == [False, False, False, True]
+
+
+def test_window_closed_in_the_first_round_is_noticed(monkeypatch):
+    assert _closed_after(monkeypatch, [1.0, 0.0]) == [True]
+
+
+def test_window_that_never_reports_visible_does_not_end_the_app(monkeypatch):
+    """OpenCV built with GTK cannot tell and always returns -1."""
+    assert not any(_closed_after(monkeypatch, [-1.0] * 5))
+
+
+def test_minimised_window_on_macos_is_not_closed(monkeypatch):
+    assert not any(_closed_after(monkeypatch, [1.0, 0.0, 0.0], platform="darwin"))

@@ -1,0 +1,128 @@
+# All settings with their defaults. To change some, copy this file to config.toml next to
+# it. Lines you do not change can be left out there. Folders are relative to this one.
+
+[model]
+# A model is a folder, or a Hugging Face id that is downloaded on first use. Setup
+# downloads these three.
+base_model = "models/stable-diffusion-v1-5"
+controlnet = "models/sd-controlnet-scribble"
+# Shows a picture while it is being generated. It has to belong to the kind of base
+# model: TAESD for Stable Diffusion 1.x and 2.x, "madebyollin/taesdxl" for XL. The colours
+# of the brush reach the picture through it as well.
+preview_decoder = "models/taesd"
+# A scheduler class of diffusers, or "" for the one that comes with the base model.
+scheduler = "UniPCMultistepScheduler"
+use_gpu = true
+# "float16", "bfloat16", or "float32". Only for the GPU: a CPU always uses float32. Some
+# GPUs, such as the GeForce GTX 16 series, need "float32", which takes twice the memory.
+precision = "float16"
+# Where the models wait while they are not needed. "none" keeps them on the GPU, which is
+# the fastest; "model" and "sequential" need less and less GPU memory, but are slower.
+# "auto" picks the fastest one that fits.
+offload = "auto"
+# Blacks out pictures that the checker of the base model flags, if it has one.
+enable_safety_checker = false
+
+[inference]
+# What happens while nothing is drawn. With "refine", the picture gets better until it is
+# finished. With "vary", other pictures of the same strokes follow. Vary changes it while
+# the app runs.
+mode = "refine"
+prompt = "colourful beautiful anime manga"
+guidance_scale = 3.5
+controlnet_conditioning_scale = 1.0
+# How closely the picture follows the colours of your strokes, from 0 for not at all to 1.
+# High values leave the models little room for light, shadow, and details.
+colour_strength = 0.5
+# Width and height of the picture, in multiples of 8.
+image_size = [512, 512]
+# The first picture after a change is there to be quick: it has the fewest steps, and its
+# shorter side is only this long. All others have the full size.
+min_image_size = 360
+# From one picture to the next, the steps rise by the change until the picture is finished
+# with the most of them. With a smaller change, the second picture comes sooner, but there
+# are more of them on the way, so the finished one comes later.
+min_inference_steps = 2
+max_inference_steps = 18
+inference_steps_change = 8
+# How far the slider between faster and finer can raise the number of steps.
+max_runtime_inference_steps = 86
+# Which part of the canvas the picture fills. With "band", an even band around every stroke.
+# With "outlines", what you drew, cut out along its own outlines. With "canvas", all of it.
+# With the last two the models always paint a whole first picture, which takes longer for a
+# small drawing.
+area = "band"
+# How far around a stroke the picture may change, in pixels. Where a picture is finished, a
+# thin line changes less: the thinner it is, the closer to it, also when it is erased among
+# others. With "outlines", things can reach up to twice as far, and with "canvas" the first
+# picture is not bound by it.
+mask_dilate = 48
+# Only the part of the picture around the strokes is generated, with this much room
+# around them, if that is less than this share of the picture and at least this large.
+crop_pad = 64
+crop_area_threshold = 0.7
+crop_min_dim = 64
+
+[reveal]
+# How your strokes spread on the canvas until their picture is there: "watercolour" seeps
+# into paper, "ink" curls through water, and "light" is a soft glow. This is how the app
+# starts; Ctrl+T changes it at any time.
+style = "watercolour"
+# How many seconds a picture takes at most to fade into the next one. Pictures that come
+# faster fade faster. One that grows out of your strokes, like all of them in vary, needs up
+# to twice as long until it is there everywhere. With 0, each one is there at once.
+fade_seconds = 0.9
+# Previews of a picture are shown from this share of its steps on. Earlier ones are full of
+# grain, which would flash up before the picture and go again.
+start_threshold = 0.9
+
+[ui]
+# Width and height at which the picture is shown. Without it, the picture is shown in
+# its own size.
+# present_size = [768, 768]
+app_title = "Scribble Diffusion"
+# How the window looks. So far there is one look, "afterglow".
+look = "afterglow"
+# How strongly the picture lights up the window around it. 0 turns that off.
+glow = 1.0
+# Whether the controls step back while you draw.
+fade_controls = true
+# The strip on the left with the colours, the eraser, and the size of the brush.
+show_palette = true
+brush_colours = [
+    "#d8352b", "#f08a24", "#f5d33c", "#3fa34d", "#35b8c4", "#2f62d9", "#8a4bc4", "#f08cb4",
+    "#8a5a34", "#f5f5f5",
+]
+brush_thickness = 2
+brush_stroke_multiplier = 1.4
+min_brush_thickness = 1
+max_brush_thickness = 20
+# The strip on the right with what one does with the picture, such as Undo and Save.
+show_toolbar = true
+show_prompt_box = true
+prompt_max_chars = 160
+# How many times per second the window is drawn.
+display_fps = 60
+# How large everything in the window is. 0 follows the setting of the screen on Windows, and
+# is 1 on other systems. A window that would not fit on the screen becomes smaller.
+window_scale = 0.0
+# Where Save puts the pictures.
+save_dir = "saved"
+# Where your last drawings are kept, so that Undo brings them back after a restart. With
+# "", none are kept.
+drawings_dir = "drawings"
+
+[debug]
+# Saves the inputs and the result of every generation as images.
+enabled = false
+dir = "debug_output"
+
+[logging]
+enabled = true
+dir = "logs"
+file_name = "app.log"
+# "DEBUG", "INFO", "WARNING", "ERROR", or "CRITICAL", for the file and for the terminal.
+level = "DEBUG"
+console_level = "INFO"
+max_bytes = 1048576
+backup_count = 5

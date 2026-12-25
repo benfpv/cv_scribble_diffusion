@@ -1,508 +1,486 @@
-"""cv_scribble_diffusion — real-time scribble-to-image OpenCV application.
+"""The application: connects the window, the brush, the animation, and the engine.
 
-Draw on the OpenCV window with your mouse; a ControlNet-guided Stable Diffusion
-inpainting pipeline continuously generates imagery around your strokes and reveals
-it with an animated wavefront that expands outward from the drawn lines.
-
-Model setup
------------
-SD v1.5 and the scribble ControlNet weights are NOT included in this repository.
-Place the model directories in the project root before running (see README.md).
-TAESD (madebyollin/taesd) is downloaded automatically on first run via HuggingFace.
+The display loop runs on the main thread. It handles input, hands new ink to the
+engine, and shows frames; the engine generates pictures on its own thread.
 """
 import os
-os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
-
-import numpy as np
 import time
+from typing import List, Optional, Tuple
+
 import cv2
-import threading
-from collections import deque
-from dataclasses import dataclass
+import numpy as np
 
-from typing import Optional
-
-from cv_scribble_diffusion.config import AppConfig
-from cv_scribble_diffusion.generation.pipeline import DiffusionPipeline
-from cv_scribble_diffusion.ui.canvas import Canvas, CanvasSnapshot
-from cv_scribble_diffusion.ui.animator import Animator
-from cv_scribble_diffusion.infra.debug import DebugWriter
-from cv_scribble_diffusion.infra.runtime_logging import configure_logging, get_logger
-from cv_scribble_diffusion.utils.colorspace import rgb_to_bgr
-from cv_scribble_diffusion.ui.overlay import UIOverlay
-from cv_scribble_diffusion.ui.windowing import create_app_window
-from cv_scribble_diffusion.app.prompt_editor import PromptEditor
-from cv_scribble_diffusion.app.state import GenState, GenerationState
-from cv_scribble_diffusion.app.frame_composer import FrameComposer, FrameState
+from cv_scribble_diffusion.app.button_help import ButtonHelp
+from cv_scribble_diffusion.app.calm import Calm, Fade
 from cv_scribble_diffusion.app.input_controller import InputController
-from cv_scribble_diffusion.generation.worker import GenerationWorker
-
+from cv_scribble_diffusion.app.keeper import DrawingKeeper
+from cv_scribble_diffusion.app.prompt_editor import PromptEditor
+from cv_scribble_diffusion.config import AppConfig
+from cv_scribble_diffusion.generation.drawing import Drawing
+from cv_scribble_diffusion.generation.engine import Engine, EngineStatus
+from cv_scribble_diffusion.generation.interfaces import PicturePipeline
+from cv_scribble_diffusion.generation.state import Mode, Phase
+from cv_scribble_diffusion.infra.runtime_logging import get_logger
+from cv_scribble_diffusion.ui.animator import Animator
+from cv_scribble_diffusion.ui.brush import Brush
+from cv_scribble_diffusion.ui.overlay import StatusInfo, UIOverlay
+from cv_scribble_diffusion.ui.palette import AUTO, BRUSH_SIZE, Tool
+from cv_scribble_diffusion.ui.reveal.styles import STYLES, style_after
+from cv_scribble_diffusion.ui.strip import Controls
+from cv_scribble_diffusion.ui.toolbar import QUALITY
+from cv_scribble_diffusion.ui.windowing import (
+    CloseWatch,
+    fitting_scale,
+    mouse_left,
+    open_window,
+    read_screen,
+)
+from cv_scribble_diffusion.utils.strokes import resize_colours, resize_strokes
 
 logger = get_logger(__name__)
 
 
 _EXIT_CONFIRM_SECONDS = 2.5
 _CLOSING_NOTICE = "Closing safely..."
-
-
-@dataclass
-class AppSnapshot:
-    """Restorable app state used for undoing the last stroke."""
-
-    canvas: CanvasSnapshot
-    prev_gen_mask: np.ndarray
-    image_size_index: int
-    inference_steps: int
+_INPUT_INTERVAL = 0.004  # seconds between two looks at the mouse and keyboard
+_NOWHERE = (-1, -1)  # where the mouse is while it is not in the window
 
 
 class App:
-    """Thin wiring layer: connects Config, Canvas, Pipeline, Animator, and UIOverlay."""
+    """Owns the parts of the application and the display loop."""
 
-    def __init__(self, cfg: Optional[AppConfig] = None):
-        self.cfg = cfg or AppConfig()
-        cfg = self.cfg
-        configure_logging(cfg.logging)
-        logger.info("Initializing App")
-
-        # Sub-systems
-        self.pipe = DiffusionPipeline(cfg)
-        self.canvas = Canvas(cfg)
-        self.animator = Animator(cfg, self.pipe.taesd, self.pipe.taesd_device)
-        self.dbg = DebugWriter(cfg.debug)
-        self.ui = UIOverlay(cfg.ui)
-        self._frame_composer = FrameComposer(cfg, self.ui)
-
-        # UI state
-        self._state = GenerationState(
-            inference_steps=cfg.inference.min_inference_steps)
-        self._max_inference_steps = cfg.inference.max_inference_steps
-        self.image_sizes_max_index = len(cfg.inference.image_sizes_ramp) - 1
-        self.exit_triggered = False
-        self._exit_confirm_stage = 0
-        self._exit_confirm_until: float = 0.0
-        self.mask_visibility_toggle = True
-        self._ui_notice: Optional[str] = None
-        self._ui_notice_until: float = 0.0
+    def __init__(self, cfg: AppConfig, pipeline: PicturePipeline):
+        self.cfg = cfg
+        self.animator = Animator(cfg)
+        self.engine = Engine(cfg, pipeline, self.animator)
+        self.brush = Brush(cfg)
+        self._stroke_begins = False  # whether it has yet to change the drawing
+        self._before_stroke: Drawing = self.engine.drawing
+        self.mouse_at = _NOWHERE
+        screen = read_screen()
+        self._sees_mouse_leave = screen is not None  # only Windows tells
+        self.ui = UIOverlay(cfg, fitting_scale(
+            UIOverlay(cfg).window_size, screen, cfg.ui.window_scale))
+        self.button_help = ButtonHelp()
+        self._calm = Calm(cfg.ui.fade_controls)
+        self._welcome_fade = Fade()
+        self._welcome_lines: List[str] = []
+        self.open_slider: Optional[str] = None  # the action that opened it
         self.prompt = PromptEditor(
-            initial_prompt=cfg.inference.prompt,
+            text=cfg.inference.prompt,
             max_chars=cfg.ui.prompt_max_chars,
-            cursor_index_fn=lambda text, x, cursor, max_chars: (
-                self.ui.prompt_cursor_index(text, x, cursor, max_chars)
-            ),
-            notify=self._set_ui_notice,
-            on_commit=self._on_prompt_committed,
+            cursor_index_fn=self.ui.prompt_cursor_index,
+            notify=self.notify,
+            on_change=self._use_prompt,
         )
+        self.input = InputController(self)
+        # The models get what the prompt field shows, also if that is not all of it.
+        if cfg.ui.show_prompt_box and self.prompt.text != cfg.inference.prompt:
+            logger.warning("The prompt field cannot show all of the prompt in the settings. "
+                           "The prompt is now: %s", self.prompt.text)
+            self.engine.set_prompt(self.prompt.text)
 
-        # FPS pacing
-        fps_opts = cfg.ui.display_fps_options
-        self._fps_index = fps_opts.index(cfg.ui.display_fps_default) if cfg.ui.display_fps_default in fps_opts else 0
-        self._display_fps = fps_opts[self._fps_index]
+        # What was drawn the last times is there to go back to, but never in the way.
+        self.keeper = DrawingKeeper(cfg.ui.drawings_dir, lambda: self.engine.drawing,
+                                    self._cannot_keep)
+        self.engine.remember(self.keeper.load(cfg.inference.image_size))
 
-        # Generation tracking
-        self._undo_stack: deque[AppSnapshot] = deque(maxlen=30)
-        self._pending_restore: Optional[AppSnapshot] = None
+        self.exit_triggered = False
+        self.mask_visible = True
+        self._style = cfg.reveal.style
+        self._exit_armed_until = 0.0
+        self._notice: Optional[str] = None
+        self._notice_until = 0.0
 
-        # Background diffusion worker owns the thread, the shutdown event, and
-        # the display-loop handshake events.
-        self.worker = GenerationWorker(
-            cfg=cfg,
-            canvas=self.canvas,
-            animator=self.animator,
-            pipeline=self.pipe,
-            dbg=self.dbg,
-            state=self._state,
-            prompt_provider=self.prompt.committed,
-            notify=self._set_ui_notice,
-            max_steps_provider=lambda: self._max_inference_steps,
-            image_sizes_max_index=self.image_sizes_max_index,
-        )
+        # What controls and shortcuts do, by name; each returns what to log.
+        self._actions = {
+            "save": self._save_picture,
+            "undo": self._undo,
+            "redo": self._redo,
+            "vary": self._toggle_mode,
+            "new": self._paint_anew,
+            "clear": self._clear,
+            "style": self._change_style,
+            "mask": self._toggle_mask,
+            "brush_dec": lambda: self._change_brush(-1),
+            "brush_inc": lambda: self._change_brush(1),
+            BRUSH_SIZE: lambda: self._toggle_slider(BRUSH_SIZE),
+            QUALITY: lambda: self._toggle_slider(QUALITY),
+            "tool_before": lambda: self._change_tool(-1),
+            "tool_after": lambda: self._change_tool(1),
+            **{tool.action: lambda tool=tool: self._take_tool(tool) for tool in self.ui.tools},
+        }
 
-        # OpenCV window
-        self._input = InputController(self)
-        borderless_applied = create_app_window(
-            cfg.ui.window_name, cfg.ui.window_size, borderless=cfg.ui.borderless_window,
-        )
-        cv2.setMouseCallback(cfg.ui.window_name, self.mouse_callback)
-        logger.info(
-            "OpenCV window ready: name=%s size=%s borderless=%s applied=%s",
-            cfg.ui.window_name, cfg.ui.window_size, cfg.ui.borderless_window, borderless_applied,
-        )
+        self._window = cfg.ui.app_title
+        open_window(self._window, self.ui.window_size, screen, self.ui.look.room)
+        cv2.setMouseCallback(self._window, self.input.handle_mouse)
+        logger.debug("Window ready: size=%s scale=%.2f", self.ui.window_size, self.ui.scale)
 
-    # -- diffusion worker delegation (preserves prior App surface) ------------
+    # -- actions --------------------------------------------------------------
 
-    @property
-    def _stop_event(self) -> threading.Event:
-        return self.worker._stop_event
-
-    @property
-    def _gen_done(self) -> threading.Event:
-        return self.worker._gen_done
-
-    @property
-    def _reset_ack(self) -> threading.Event:
-        return self.worker._reset_ack
-
-    @property
-    def _prev_gen_mask(self) -> np.ndarray:
-        return self.worker.prev_gen_mask
-
-    @_prev_gen_mask.setter
-    def _prev_gen_mask(self, value: np.ndarray):
-        self.worker.prev_gen_mask = value
-
-    @property
-    def _consecutive_failures(self) -> int:
-        return self.worker._consecutive_failures
-
-    @_consecutive_failures.setter
-    def _consecutive_failures(self, value: int):
-        self.worker._consecutive_failures = value
-
-    @property
-    def _max_consecutive_failures(self) -> int:
-        return self.worker._max_consecutive_failures
-
-    @_max_consecutive_failures.setter
-    def _max_consecutive_failures(self, value: int):
-        self.worker._max_consecutive_failures = value
-
-    def async_diffusion(self):
-        """Run the background diffusion loop (delegates to GenerationWorker)."""
-        self.worker.run()
-
-    # -- generation state (lock-guarded, delegated to GenerationState) --------
-
-    @property
-    def _gen_state(self) -> GenState:
-        return self._state.gen_state
-
-    @_gen_state.setter
-    def _gen_state(self, value: GenState):
-        self._state.gen_state = value
-
-    @property
-    def _inference_steps(self) -> int:
-        return self._state.inference_steps
-
-    @_inference_steps.setter
-    def _inference_steps(self, value: int):
-        self._state.inference_steps = value
-
-    @property
-    def current_inference_steps(self) -> int:
-        return self._state.current_inference_steps
-
-    @current_inference_steps.setter
-    def current_inference_steps(self, value: int):
-        self._state.current_inference_steps = value
-
-    @property
-    def image_size_index(self) -> int:
-        return self._state.image_size_index
-
-    @image_size_index.setter
-    def image_size_index(self, value: int):
-        self._state.image_size_index = value
-
-    @property
-    def _thread_error(self) -> Optional[str]:
-        return self._state.thread_error
-
-    @_thread_error.setter
-    def _thread_error(self, value: Optional[str]):
-        self._state.thread_error = value
-
-    @property
-    def _gen_count(self) -> int:
-        return self._state.gen_count
-
-    @_gen_count.setter
-    def _gen_count(self, value: int):
-        self._state.gen_count = value
-
-    # -- mouse / keyboard -----------------------------------------------------
-
-    def _handle_keypress(self, key_code: int):
-        """Map keyboard input to toolbar-equivalent actions."""
-        self._input.handle_keypress(key_code)
-
-    def _on_prompt_committed(self, changed: bool, new_prompt: str):
-        """Apply generation side-effects when the prompt changes on commit."""
-        if not changed:
+    def perform(self, action: str, source: str):
+        """Carry out what a control or its keyboard shortcut is for."""
+        if action == "exit":
+            self._request_exit(source)
             return
-        self._inference_steps = self.cfg.inference.min_inference_steps
-        self.image_size_index = 0
-        if np.any(self.canvas.mask):
-            self._state.transition(GenState.IDLE, GenState.READY)
-        self._announce("Prompt updated", source="Prompt")
-        self._set_ui_notice(
-            f"Prompt updated ({len(new_prompt)}/{self.cfg.ui.prompt_max_chars})")
+        self.disarm_exit()
+        logger.info("[%s] %s", source, self._actions[action]())
 
-    def mouse_callback(self, event, x, y, flags, param):
-        """OpenCV mouse callback: toolbar hits and canvas strokes."""
-        self._input.handle_mouse(event, x, y, flags, param)
+    # A stroke that is still being drawn ends first, so it is a step like any other.
 
-    def reset_canvas(self):
-        """Clear all stroke data, imagery, and animation state."""
-        logger.warning("Resetting canvas state")
-        self._undo_stack.clear()
-        self._pending_restore = None
-        self.canvas.reset()
-        self.animator.reset()
-        self._inference_steps = self.cfg.inference.min_inference_steps
-        self._gen_count = 0
-        self.worker.reset_tracking()
-        self._thread_error = None
-        if self._gen_state == GenState.GENERATING:
-            self._gen_state = GenState.RESETTING
+    def _undo(self) -> str:
+        self.end_stroke()
+        varied = self.engine.status.mode is Mode.VARY
+        was_empty = not self.engine.drawing.has_strokes
+        if not self.engine.undo():
+            return self._tell("Nothing to undo")
+        self.prompt.replace(self.engine.drawing.prompt)
+        if varied and self.engine.status.mode is Mode.REFINE:
+            return self._tell("This picture stays. Vary goes on with others")
+        if was_empty:
+            return self._tell("Your last drawing is back")
+        return self._tell("Undone. Redo brings it back")
+
+    def _redo(self) -> str:
+        self.end_stroke()
+        if not self.engine.redo():
+            return self._tell("Nothing to redo")
+        self.prompt.replace(self.engine.drawing.prompt)
+        return self._tell("Redone")
+
+    def _toggle_mode(self) -> str:
+        self.end_stroke()
+        if self.engine.status.mode is Mode.VARY:
+            self.engine.set_mode(Mode.REFINE)
+            return self._tell("Refine: this picture stays")
+        self.engine.set_mode(Mode.VARY)
+        return self._tell("Vary: one picture after another. Undo goes back and stops")
+
+    def _paint_anew(self) -> str:
+        self.end_stroke()
+        if not self.engine.paint_anew():
+            return self._tell("Nothing is drawn yet")
+        return self._tell("Another picture is coming. Undo brings this one back")
+
+    def _clear(self) -> str:
+        self.end_stroke()
+        drawing = self.engine.drawing
+        if not self.engine.clear():
+            return self._tell("Nothing to clear")
+        self.keeper.cleared(drawing)
+        return self._tell("Cleared. Undo brings it back")
+
+    def _save_picture(self) -> str:
+        """Save the picture, without the strokes."""
+        drawing = self.engine.drawing  # the engine can replace it at any time
+        if not drawing.has_picture:
+            return self._tell("There is no picture yet")
+        folder = self.cfg.ui.save_dir
+        stem = time.strftime("saved_image_%Y%m%d_%H%M%S")
+        name = f"{stem}.png"
+        n = 1
+        while os.path.exists(os.path.join(folder, name)):  # saved more than once in a second
+            name = f"{stem}_{n}.png"
+            n += 1
+
+        path = os.path.abspath(os.path.join(folder, name))
+        try:
+            os.makedirs(folder or ".", exist_ok=True)
+            drawing.picture.save(path)
+        except OSError as exc:
+            self.notify("Save failed: could not write the file")
+            return f"Could not save {path}: {exc}"
+        self.notify(f"Saved {name}")
+        return f"Saved {path}"
+
+    def _change_style(self) -> str:
+        """Take the next style. A stroke that is being drawn goes on in it."""
+        self._style = style_after(self._style)
+        self.animator.use_style(self._style)
+        return self._tell(STYLES[self._style].about)
+
+    def _toggle_mask(self) -> str:
+        self.mask_visible = not self.mask_visible
+        return f"Strokes {'shown' if self.mask_visible else 'hidden'}"
+
+    def _change_brush(self, change: int) -> str:
+        self.brush.size += change
+        return f"Brush size: {self.brush.size}"
+
+    def _toggle_slider(self, action: str) -> str:
+        self.open_slider = None if self.open_slider == action else action
+        return f"Slider for {action} {'opened' if self.open_slider else 'closed'}"
+
+    def _take_tool(self, tool: Tool) -> str:
+        self.end_stroke()
+        self.brush.tool = tool
+        if tool.erases:
+            return self._tell("Eraser: rub over strokes to remove them")
+        if tool.colour:
+            return self._tell("New strokes are painted in this colour")
+        return self._tell("The models choose the colours of new strokes")
+
+    def _change_tool(self, change: int) -> str:
+        """Take the tool above or below. The palette has to show which one it is."""
+        if not self.ui.shows(AUTO.action):
+            return "There is no palette"
+        tools = self.ui.tools
+        place = tools.index(self.brush.tool) + change
+        return self._take_tool(tools[max(0, min(place, len(tools) - 1))])
+
+    # -- sliders ----------------------------------------------------------------
+
+    def _slider_range(self) -> Tuple[int, int, int]:
+        """The least and the most that the open slider can set, and what is set now."""
+        if self.open_slider == BRUSH_SIZE:
+            ui = self.cfg.ui
+            return ui.min_brush_thickness, ui.max_brush_thickness, self.brush.size
+        inference = self.cfg.inference
+        return (inference.min_inference_steps, inference.runtime_step_cap,
+                self.engine.status.max_steps)
+
+    # Most of what one wants is near the lower end, so that gets more of the track.
+
+    def _slider_value(self) -> float:
+        least, most, now = self._slider_range()
+        return ((now - least) / max(1, most - least)) ** 0.5
+
+    def slide_to(self, x: int):
+        """Set what the open slider is for from a window position."""
+        least, most, before = self._slider_range()
+        wanted = least + round((most - least) * self.ui.slider_value(self.open_slider, x) ** 2)
+        if wanted == before:
+            return
+        if self.open_slider == BRUSH_SIZE:
+            self.brush.size = wanted
         else:
-            self._gen_state = GenState.IDLE
-            self.animator.set_display_frame(
-                np.zeros((*self.cfg.ui.present_size, 3), dtype="uint8"))
+            steps = self.engine.set_max_steps(wanted)
+            self.notify(f"Pictures are finished at {steps} steps")
+
+    # -- strokes and prompt ---------------------------------------------------
+
+    def begin_stroke(self, x: int, y: int):
+        """Start a stroke at canvas position (x, y)."""
+        self.end_stroke()  # if the end of the last one was missed
+        self._stroke_begins = True
+        self._before_stroke = self.engine.drawing
+        self.brush.begin(x, y)
+
+    def continue_stroke(self, x: int, y: int):
+        """Draw on to canvas position (x, y)."""
+        self.brush.move(x, y)
+
+    def end_stroke(self):
+        """Finish the stroke."""
+        if not self.brush.drawing:
+            return
+        self._hand_over_ink()
+        self.brush.drop()
+        if not self.brush.tool.erases:
+            return
+        if self._stroke_begins:
+            self.notify("Nothing to erase here. To draw, take a colour on the left")
+        elif not self.engine.drawing.has_strokes:
+            self.keeper.cleared(self._before_stroke)
+            self.notify("Nothing is left. Undo brings it back")
+
+    def _hand_over_ink(self):
+        """Give the engine what was drawn or erased since the last time."""
+        ink, tool = self.brush.take_ink(), self.brush.tool
+        if ink is None:
+            return
+        # An eraser can move for a while before it meets a stroke. Only then does the step
+        # begin that an undo takes back.
+        continues = not self._stroke_begins
+        if not tool.erases:
+            self.animator.add_ink(ink, tool.colour, self.brush.width_in_picture)
+            self.engine.add_strokes(ink, tool.colour, continues)
+            self._stroke_begins = False
+        elif self.engine.erase(ink, continues):
+            self._stroke_begins = False
+
+    def _use_prompt(self, prompt: str):
+        self.engine.set_prompt(prompt)
+        logger.info("[Prompt] Changed to: %s", prompt)
+        self.notify(f"Prompt updated ({len(prompt)}/{self.cfg.ui.prompt_max_chars})")
+
+    # -- exit -----------------------------------------------------------------
 
     def trigger_exit(self):
-        """Signal the application to exit."""
+        """End the display loop and the engine."""
         self.exit_triggered = True
-        self._stop_event.set()
-        self._set_ui_notice(_CLOSING_NOTICE, duration_s=10.0)
-        # Unblock any thread waiting on these events so it can observe stop.
-        self._reset_ack.set()
-        self._gen_done.set()
-        logger.info("Exit triggered")
-
-    def _clear_exit_confirmation(self):
-        """Cancel any pending two-step exit confirmation."""
-        self._exit_confirm_stage = 0
-        self._exit_confirm_until = 0.0
+        self.engine.request_stop()
 
     def _request_exit(self, source: str):
-        """Arm or confirm exit through a shared two-step UX."""
-        now = time.time()
-        if now > self._exit_confirm_until:
-            self._clear_exit_confirmation()
-
-        if self._exit_confirm_stage >= 1:
-            self._announce(_CLOSING_NOTICE, source=source)
-            self._clear_exit_confirmation()
+        """Exit on the second request in a row. An open slider is closed first."""
+        if self.open_slider is not None:
+            self.open_slider = None
+            return
+        if self._exit_armed:
+            logger.info("[%s] Exit", source)
             self.trigger_exit()
             return
+        self._exit_armed_until = time.monotonic() + _EXIT_CONFIRM_SECONDS
+        self.notify("Press Esc again to quit. Your drawing is kept",
+                    duration_s=_EXIT_CONFIRM_SECONDS)
 
-        self._exit_confirm_stage = 1
-        self._exit_confirm_until = now + _EXIT_CONFIRM_SECONDS
-        notice = "Press Esc or click EXIT again to quit"
-        self._announce(notice, source=source)
-        self._set_ui_notice(notice, duration_s=_EXIT_CONFIRM_SECONDS)
+    @property
+    def _exit_armed(self) -> bool:
+        return time.monotonic() < self._exit_armed_until
 
-    def _cycle_fps(self):
-        """Cycle through the available FPS presets."""
-        opts = self.cfg.ui.display_fps_options
-        self._fps_index = (self._fps_index + 1) % len(opts)
-        self._display_fps = opts[self._fps_index]
-        self.animator.set_interp_fps(self._display_fps)
-        self._announce(f"Display FPS: {self._display_fps}", source="Toolbar")
+    def disarm_exit(self):
+        """Forget a first exit request, because the user went on working."""
+        self._exit_armed_until = 0.0
 
-    def _save_image(self):
-        """Save the current generated image to the working directory."""
-        ucfg = self.cfg.ui
+    # -- messages -------------------------------------------------------------
 
+    def notify(self, message: str, duration_s: float = 3.0):
+        """Display a short-lived message on the canvas."""
+        self._notice = message
+        self._notice_until = time.monotonic() + duration_s
 
-        # Timestamped filename avoids fragile counter math and the missing _1 case.
-        image_save_name = time.strftime("saved_image_%Y%m%d_%H%M%S.png")
-        # If the user spam-saves within the same second, append a short suffix.
-        if os.path.isfile(image_save_name):
-            stem, ext = os.path.splitext(image_save_name)
-            n = 1
-            while os.path.isfile(f"{stem}_{n}{ext}"):
-                n += 1
-            image_save_name = f"{stem}_{n}{ext}"
+    def _tell(self, message: str) -> str:
+        """Display a message about an action, which also goes to the log."""
+        self.notify(message)
+        return message
 
-        self._announce(f"Saving {image_save_name}", source="Toolbar")
-        saved_path = os.path.abspath(image_save_name)
-        img = cv2.resize(
-            rgb_to_bgr(np.array(self.canvas.image)),
-            ucfg.present_size, interpolation=cv2.INTER_NEAREST)
-        ok = cv2.imwrite(image_save_name, img)
-        if ok:
-            self._set_ui_notice(f"Saved snapshot: {saved_path}")
-        else:
-            self._set_ui_notice("Save failed: could not write file")
+    def _cannot_keep(self):
+        self.notify("Your drawing cannot be kept for later. The log says why", duration_s=6.0)
 
-    def _adjust_brush_thickness(self, delta: int):
-        """Increase or decrease brush thickness from toolbar controls."""
-        self.canvas.set_brush_thickness(self.canvas.brush_thickness + delta)
-        self._announce(
-            f"Brush Thickness: {self.canvas.brush_thickness}", source="Toolbar",
-        )
-
-    def _announce(self, message: str, source: str = "User"):
-        """Single sink for user-facing actions: prints to stdout and logs at INFO.
-
-        Keeps console output and structured logs in one place so the message
-        can't drift between them and so future routing (e.g., status bar) is
-        a one-line change.
-        """
-        line = f"...[{source}] {message}..."
-        print(line)
-        logger.info("[%s] %s", source, message)
-
-    def _set_ui_notice(self, message: str, duration_s: float = 3.0):
-        """Display a short-lived status message in the bottom bar."""
-        self._ui_notice = message
-        self._ui_notice_until = time.time() + max(duration_s, 0.1)
-
-    def _current_ui_notice(self) -> Optional[str]:
-        """Return active status message if still within its visibility window."""
-        if self._ui_notice and time.time() <= self._ui_notice_until:
-            return self._ui_notice
-        self._ui_notice = None
-        self._ui_notice_until = 0.0
-        return None
-
-    def _ui_generation_progress(self) -> float:
-        """Progress value for the UI progress bar.
-
-        Keep the no-flicker behavior between back-to-back READY/GENERATING
-        cycles, but force a clear idle bar when no generation is requested.
-        """
-        progress = self.animator.generation_progress
-        if self._gen_state == GenState.IDLE:
-            return 0.0
-        return max(0.0, min(progress, 1.0))
-
-    def _compose_window_frame(self, display_frame: np.ndarray,
-                              canvas_notice: Optional[str] = None) -> np.ndarray:
-        """Build a complete UI frame for normal display or shutdown notice."""
-        if time.time() > self._exit_confirm_until:
-            self._clear_exit_confirmation()
-        exit_armed = self._exit_confirm_stage > 0
-        gen_state = self._gen_state
-        state = FrameState(
-            is_generating=gen_state == GenState.GENERATING,
-            is_resetting=gen_state == GenState.RESETTING,
-            exit_active=exit_armed or self.exit_triggered,
-            mask_visibility=self.mask_visibility_toggle,
-            current_inference_steps=self.current_inference_steps,
-            gen_count=self._gen_count,
-            max_inference_steps=self._max_inference_steps,
-            generation_progress=self._ui_generation_progress(),
-            display_fps=self._display_fps,
-            brush_thickness=self.canvas.brush_thickness,
-            mask_active=self.canvas.mask_active,
-            mask_present=self.canvas.mask_present,
-            has_active_strokes=self.canvas.has_active_strokes,
-            prompt_info=self.prompt.info(self.cfg.ui.show_prompt_box),
-            ui_notice=self._current_ui_notice(),
-            thread_error=self._thread_error,
-            canvas_notice=canvas_notice,
-        )
-        return self._frame_composer.compose(display_frame, state)
-
-    def _show_closing_frame(self, display_frame: np.ndarray):
-        """Publish one final visible frame before shutdown cleanup can block."""
-        frame = self._compose_window_frame(display_frame, canvas_notice=_CLOSING_NOTICE)
-        cv2.imshow(self.cfg.ui.window_name, frame)
-        cv2.waitKeyEx(1)
-
-    def _adjust_max_inference_steps(self, delta: int):
-        """Adjust the runtime max number of diffusion steps."""
-        icfg = self.cfg.inference
-        runtime_cap = icfg.runtime_step_cap
-        new_max = max(icfg.min_inference_steps, min(self._max_inference_steps + delta, runtime_cap))
-        if new_max == self._max_inference_steps:
-            return
-        self._max_inference_steps = new_max
-        self._inference_steps = min(self._inference_steps, self._max_inference_steps)
-        self.current_inference_steps = min(self.current_inference_steps, self._max_inference_steps)
-        self._announce(
-            f"Max Diffusion Steps: {self._max_inference_steps}", source="Toolbar",
-        )
-
-    def _snapshot_state(self) -> AppSnapshot:
-        """Capture restorable application state before a user stroke."""
-        return AppSnapshot(
-            canvas=self.canvas.snapshot(),
-            prev_gen_mask=self._prev_gen_mask.copy(),
-            image_size_index=self.image_size_index,
-            inference_steps=self._inference_steps,
-        )
-
-    def _restore_snapshot(self, snapshot: AppSnapshot):
-        """Restore a previous application state for undo."""
-        self.canvas.restore(snapshot.canvas)
-        self._prev_gen_mask = snapshot.prev_gen_mask.copy()
-        self.image_size_index = snapshot.image_size_index
-        self._inference_steps = snapshot.inference_steps
-        self._thread_error = None
-        self.animator.reset()
-        display = cv2.resize(
-            rgb_to_bgr(np.array(self.canvas.image)),
-            self.cfg.ui.present_size,
-            interpolation=cv2.INTER_LINEAR,
-        )
-        self.animator.set_display_frame(display)
-        self._gen_state = GenState.READY if np.any(self.canvas.mask) else GenState.IDLE
-
-    def _undo_last_stroke(self):
-        """Undo the most recent stroke by restoring the prior app snapshot."""
-        if not self._undo_stack:
-            self._announce("Undo unavailable", source="Toolbar")
-            return
-
-        snapshot = self._undo_stack.pop()
-        if self._gen_state == GenState.GENERATING:
-            self._pending_restore = snapshot
-            self._gen_state = GenState.RESETTING
-            return
-
-        self._restore_snapshot(snapshot)
-        self._announce("Undo last stroke", source="Toolbar")
+    @property
+    def notice(self) -> Optional[str]:
+        """The message, while it lasts."""
+        return self._notice if time.monotonic() < self._notice_until else None
 
     # -- display loop ---------------------------------------------------------
 
-    def run(self):
-        """Start the diffusion thread and enter the OpenCV display/event loop."""
-        cfg = self.cfg
-        ucfg = cfg.ui
-        icfg = cfg.inference
-        self.worker.start()
+    def _visible_strokes(self) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """The strokes to show on top of the picture and their colours, at display size."""
+        brush, size = self.brush, self.cfg.present_size
+        if self.mask_visible or brush.tool.erases:  # nobody can erase what does not show
+            drawing = self.engine.drawing
+            return resize_strokes(drawing.strokes, size), resize_colours(drawing.colours, size)
+        if not brush.drawing:
+            return None, None
+        colours = None
+        if brush.tool.colour:
+            colours = np.full((*brush.stroke.shape, 4), (*brush.tool.colour, 255), np.uint8)
+        return brush.stroke, colours
 
+    def _eraser(self) -> Optional[Tuple[int, int, int]]:
+        """Where the eraser is over the canvas, and its radius."""
+        if not self.brush.tool.erases or not self.ui.on_canvas(*self.mouse_at):
+            return None
+        return (*self.ui.canvas_position(*self.mouse_at), self.brush.radius)
+
+    def _welcome(self, can_undo: bool) -> Tuple[List[str], float]:
+        """What to do with an empty canvas, and how strongly to show it.
+
+        It makes way for a mouse on the canvas, whose user is about to draw.
+        """
+        is_empty = not (self.engine.drawing.has_strokes or self.brush.drawing)
+        if is_empty:  # or else the words would change while they fade away
+            self._welcome_lines = ["Draw something", "A picture follows your strokes"]
+            if can_undo:
+                self._welcome_lines.append("Undo brings back your last drawing")
+        return self._welcome_lines, self._welcome_fade.towards(
+            is_empty and not self.ui.on_canvas(*self.mouse_at))
+
+    def _controls(self, engine: EngineStatus) -> Controls:
+        """How the controls look now."""
+        lit, off = set(), set()
+        if engine.mode is Mode.VARY:
+            lit.add("vary")
+        if self.mask_visible:
+            lit.add("mask")
+        if not engine.can_undo:
+            off.add("undo")
+        if not engine.can_redo:
+            off.add("redo")
+        if not self.engine.drawing.has_strokes:
+            off.update(("new", "clear"))
+        if not self.engine.drawing.has_picture:
+            off.add("save")
+        return Controls(
+            tool=self.brush.tool.action,
+            dot_radius=self.brush.dot_radius,
+            lit=lit,
+            off=off,
+            hovered=self.button_help.pointed_at,
+            strength=self._calm.strength(self.brush.drawing, self.ui.on_canvas(*self.mouse_at)),
+        )
+
+    def _compose_frame(self, banner: Optional[str] = None) -> np.ndarray:
+        """Draw the window as it is now."""
+        engine = self.engine.status
+        # After Clear, the engine needs a moment to stop.
+        idle = engine.phase is Phase.IDLE or not self.engine.drawing.has_strokes
+        ink, colours = self._visible_strokes()
+        welcome, welcome_strength = self._welcome(engine.can_undo)
+        return self.ui.compose_frame(
+            picture=self.animator.current_frame(),
+            ink=ink,
+            colours=colours,
+            # The line keeps its length between two pictures so it does not
+            # flicker, but is gone when no picture is wanted.
+            progress=0.0 if idle else self.animator.progress,
+            status=StatusInfo(
+                painting=not idle,
+                varying=engine.mode is Mode.VARY,
+                has_picture=engine.steps is not None,
+                notice=self.notice,
+                error=engine.error,
+            ),
+            prompt=self.prompt.info(),
+            controls=self._controls(engine),
+            eraser=self._eraser(),
+            welcome=welcome,
+            welcome_strength=welcome_strength,
+            help_for=self.button_help.action,
+            slider=(self.open_slider, self._slider_value()) if self.open_slider else None,
+            banner=banner,
+        )
+
+    def _notice_mouse_leaving(self):
+        """Forget where the mouse was once it has left the window."""
+        if self._sees_mouse_leave and self.mouse_at != _NOWHERE and mouse_left(self._window):
+            self.mouse_at = _NOWHERE
+            self.button_help.point_at(None)
+
+    def _handle_input_until(self, frame_end: float):
+        """Follow the mouse and keyboard until it is time for the next frame.
+
+        Looking often keeps strokes smooth at a low frame rate: the window
+        system only reports where the mouse is, not where it has been.
+        """
         while True:
-            if self.canvas.commit_active_to_mask():
-                self.image_size_index = 0
-                self._inference_steps = icfg.min_inference_steps
-                self._state.transition(GenState.IDLE, GenState.READY)
+            self.input.handle_key(cv2.pollKey())
+            left = frame_end - time.perf_counter()
+            if left <= 0 or self.exit_triggered:
+                return
+            time.sleep(min(left, _INPUT_INTERVAL))
 
-            if self._gen_state == GenState.RESETTING:
-                if self._gen_done.wait(timeout=0):
-                    self._gen_done.clear()
-                    if self._pending_restore is not None:
-                        snapshot = self._pending_restore
-                        self._pending_restore = None
-                        self._restore_snapshot(snapshot)
-                    else:
-                        self._gen_state = GenState.IDLE
-                        self.animator.set_display_frame(
-                            np.zeros((*ucfg.present_size, 3), dtype="uint8"))
-                    self._reset_ack.set()
-            elif self._gen_done.is_set():
-                self._gen_done.clear()
-                self._reset_ack.set()
+    def run(self):
+        """Start the engine and show the window until the user leaves."""
+        close_watch = CloseWatch(self._window)
+        self.engine.start()
+        self.keeper.start()
+        try:
+            while not self.exit_triggered:
+                frame_end = time.perf_counter() + 1.0 / self.cfg.ui.display_fps
+                self._hand_over_ink()
+                self._notice_mouse_leaving()
+                cv2.imshow(self._window, self._compose_frame())
+                self._handle_input_until(frame_end)
 
-            display_frame = self.animator.get_display_frame()
-            window_frame = self._compose_window_frame(display_frame)
-
-            cv2.imshow(ucfg.window_name, window_frame)
-            key_code = cv2.waitKeyEx(1)
-            self._handle_keypress(key_code)
-
-            if self.exit_triggered:
-                self._show_closing_frame(display_frame)
-                break
-            time.sleep(1.0 / self._display_fps)
-
-        self._stop_event.set()
-        self.animator.stop()
-        self.worker.stop(join_timeout=2.0)
-        logger.info("Application shutdown")
-        cv2.destroyAllWindows()
-
+                if close_watch.closed():
+                    self.trigger_exit()  # showing another frame would reopen the window
+                elif self.exit_triggered:
+                    # Waiting for the models can take a while, so say what happens.
+                    cv2.imshow(self._window, self._compose_frame(banner=_CLOSING_NOTICE))
+                    cv2.pollKey()
+        finally:
+            self.keeper.stop()
+            self.engine.stop()
+            cv2.destroyAllWindows()
+        logger.info("Closed")

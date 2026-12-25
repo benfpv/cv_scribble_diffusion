@@ -1,15 +1,14 @@
-"""Compatibility launcher for the packaged cv_scribble_diffusion app."""
+"""Starts the app, installed or not, with everything it reads and writes in this folder."""
 
-from pathlib import Path
+import os
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+sys.path.insert(0, str(ROOT / "src"))
 
 from cv_scribble_diffusion.app.startup import main
 
-
 if __name__ == "__main__":
-    main()
+    os.chdir(ROOT)
+    sys.exit(main())

@@ -1,72 +1,69 @@
-"""Tests for debug artifact writing helpers."""
+"""Tests for the optional debug images."""
 
-import os
+from dataclasses import replace
 
 import numpy as np
 from PIL import Image
 
 from cv_scribble_diffusion.config import DebugConfig
-from cv_scribble_diffusion.infra.debug import DebugWriter, _write_image
+from cv_scribble_diffusion.generation.inputs import CanvasNoise, InpaintInputs
+from cv_scribble_diffusion.infra.debug import DebugWriter
+
+PICTURE = Image.new("RGB", (32, 32))
+INPUTS = InpaintInputs(
+    Image.new("RGB", (16, 16), (10, 20, 30)), Image.new("L", (16, 16)),
+    Image.new("RGB", (16, 16)), CanvasNoise(1, (32, 32), (0, 0, 32, 32)))
 
 
-def test_debug_writer_disabled_is_noop(tmp_path):
-    writer = DebugWriter(DebugConfig(enabled=False, dir=str(tmp_path)))
-    writer.save("disabled", Image.new("RGB", (8, 8), (0, 0, 0)), info="ignored")
-    assert os.listdir(tmp_path) == []
+def test_nothing_is_written_unless_enabled(tmp_path):
+    folder = tmp_path / "debug"
+    writer = DebugWriter(DebugConfig(enabled=False, dir=str(folder)))
+    writer.save("result", PICTURE)
+    writer.save_cycle(PICTURE, (8, 8, 24, 24), INPUTS, steps=2)
+    assert not folder.exists()
 
 
-def test_debug_writer_save_writes_png_and_info(tmp_path):
+def test_images_are_numbered_in_order(tmp_path):
+    writer = DebugWriter(DebugConfig(enabled=True, dir=str(tmp_path / "debug")))
+    writer.save_cycle(PICTURE, None, INPUTS, steps=2)
+    writer.save("result", PICTURE)
+
+    names = sorted(path.name for path in (tmp_path / "debug").iterdir())
+    assert [name[:4] for name in names] == ["0001", "0002", "0003", "0004", "0005"]
+    assert [name.split("_", 2)[2] for name in names] == [
+        "picture_2steps_16x16.png", "init.png", "mask.png", "control.png", "result.png"]
+    init = tmp_path / "debug" / names[1]
+    with Image.open(init) as image:
+        assert image.getpixel((0, 0)) == (10, 20, 30)
+
+
+def test_colours_are_saved_if_there_are_any(tmp_path):
     writer = DebugWriter(DebugConfig(enabled=True, dir=str(tmp_path)))
-    writer.save("sample", Image.new("RGB", (8, 8), (10, 20, 30)), info="hello")
-
-    files = sorted(os.listdir(tmp_path))
-    assert any(name.endswith("_sample.png") for name in files)
-    txt_file = next(name for name in files if name.endswith("_sample.txt"))
-    with open(tmp_path / txt_file, "r", encoding="utf-8") as fh:
-        assert fh.read() == "hello"
+    colours = Image.new("RGBA", (16, 16), (200, 40, 30, 255))
+    writer.save_cycle(PICTURE, None, replace(INPUTS, colours=colours), steps=2)
+    with Image.open(next(tmp_path.glob("0005_*_colours.png"))) as image:
+        assert image.getpixel((0, 0)) == (200, 40, 30, 255)
 
 
-def test_write_image_rgb_array_uses_rgb_to_bgr(monkeypatch, tmp_path):
-    captured = {}
-
-    def fake_rgb_to_bgr(arr):
-        captured["converted"] = True
-        return np.full_like(arr, 7)
-
-    def fake_imwrite(path, arr):
-        captured["path"] = path
-        captured["array"] = arr.copy()
-        return True
-
-    monkeypatch.setattr("cv_scribble_diffusion.infra.debug.rgb_to_bgr", fake_rgb_to_bgr)
-    monkeypatch.setattr("cv_scribble_diffusion.infra.debug.cv2.imwrite", fake_imwrite)
-
-    image = np.zeros((4, 4, 3), dtype=np.uint8)
-    out_path = str(tmp_path / "rgb.png")
-    _write_image(out_path, image)
-
-    assert captured["converted"] is True
-    assert captured["path"] == out_path
-    assert np.all(captured["array"] == 7)
+def test_images_that_cannot_be_written_do_not_stop_the_app(tmp_path, monkeypatch):
+    warnings = []
+    monkeypatch.setattr("cv_scribble_diffusion.infra.debug.logger.warning",
+                        lambda message, *values: warnings.append(message % values))
+    file = tmp_path / "debug"
+    file.write_text("in the way")
+    writer = DebugWriter(DebugConfig(enabled=True, dir=str(file)))
+    writer.save_cycle(PICTURE, None, INPUTS, steps=2)
+    writer.save("result", PICTURE)
+    assert len(warnings) == 1 and "cannot be written" in warnings[0]
 
 
-def test_save_annotated_crop_draws_green_outline(tmp_path, monkeypatch):
+def test_crop_is_marked_on_a_copy_of_the_picture(tmp_path):
     writer = DebugWriter(DebugConfig(enabled=True, dir=str(tmp_path)))
-    captured = {}
+    writer.save_cycle(PICTURE, (8, 8, 24, 24), INPUTS, steps=2)
 
-    def fake_save(tag, image, info=""):
-        captured["tag"] = tag
-        captured["image"] = np.array(image)
-        captured["info"] = info
-
-    monkeypatch.setattr(writer, "save", fake_save)
-
-    canvas = Image.new("RGB", (32, 32), (0, 0, 0))
-    writer.save_annotated_crop(canvas, (8, 8, 24, 24), info="crop")
-
-    assert captured["tag"] == "crop_box"
-    assert captured["info"] == "crop"
-    # Top-left outline pixel is green.
-    assert tuple(captured["image"][8, 8]) == (0, 255, 0)
-    # Interior remains untouched black.
-    assert tuple(captured["image"][16, 16]) == (0, 0, 0)
+    with Image.open(next(tmp_path.glob("0001_*.png"))) as image:
+        marked = np.array(image)
+    assert tuple(marked[8, 8]) == tuple(marked[23, 23]) == (0, 255, 0)
+    assert not marked[7].any() and not marked[24].any()  # not around it
+    assert tuple(marked[16, 16]) == (0, 0, 0)
+    assert not np.asarray(PICTURE).any()

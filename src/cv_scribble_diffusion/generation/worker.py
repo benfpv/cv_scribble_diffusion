@@ -1,265 +1,237 @@
-"""Background diffusion worker.
+"""Background worker: owns the thread that runs the models.
 
-Owns the daemon thread that drives the Stable Diffusion inpainting pipeline,
-the cooperative-shutdown event, and the display-loop handshake events. The
-worker reads and mutates shared generation state through a
-:class:`~cv_scribble_diffusion.app.state.GenerationState` instance so the
-display loop and the worker stay synchronized.
+It shares a :class:`~cv_scribble_diffusion.generation.state.GenerationState`
+with the front end: the front end requests and drops cycles, the worker runs them.
 """
-import time
+import math
 import threading
-from typing import Callable, Optional
+import time
+from typing import Optional
 
 import cv2
 import numpy as np
 
+from cv_scribble_diffusion.config import InferenceConfig, Size
+from cv_scribble_diffusion.generation.areas import KINDS
+from cv_scribble_diffusion.generation.drawing import Areas
 from cv_scribble_diffusion.generation.inputs import (
-    decide_crop, make_dilation_kernel, make_control_image,
-    compute_dist_map_inputs, build_inpaint_inputs,
+    build_inpaint_inputs,
+    crop_around,
+    cut,
+    new_strokes,
 )
-from cv_scribble_diffusion.utils.colorspace import rgb_to_bgr
+from cv_scribble_diffusion.generation.interfaces import (
+    EngineView,
+    PicturePipeline,
+    PictureTooLargeError,
+)
+from cv_scribble_diffusion.generation.state import GenerationState, Job, Phase
+from cv_scribble_diffusion.infra.debug import DebugWriter
 from cv_scribble_diffusion.infra.runtime_logging import get_logger
-from cv_scribble_diffusion.app.state import GenState, GenerationState
-
+from cv_scribble_diffusion.utils.geometry import Region
 
 logger = get_logger(__name__)
 
 
-class _DiffusionCancelled(Exception):
-    """Raised inside the pipeline step callback to abort cleanly on shutdown."""
+_STOP_CHECK_SECONDS = 0.1
+_SHOWN_CHECK_SECONDS = 0.02  # a new stroke waits this long at most
+_FAILURES_BEFORE_WARNING = 5
+_FIRST_RETRY_SECONDS = 0.25
+_MAX_RETRY_SECONDS = 4.0
+_SHARE_AFTER_FAILURE = 0.75  # of the pixels that did not fit into memory
+
+
+class _CycleDropped(Exception):
+    """Ends a cycle whose picture nobody is waiting for any more."""
 
 
 class GenerationWorker:
-    """Drives diffusion cycles on a background thread.
+    """Runs generation cycles on a background thread."""
 
-    The worker exposes the ``_stop_event``/``_gen_done``/``_reset_ack`` events
-    used to coordinate with the display loop, plus ``start``/``stop`` lifecycle
-    helpers. The actual loop body lives in :meth:`run`.
-    """
+    def __init__(self, cfg: InferenceConfig, pipeline: PicturePipeline, view: EngineView,
+                 debug: DebugWriter, state: GenerationState):
+        self._cfg = cfg
+        self._kind = KINDS[cfg.area](cfg.mask_dilate)
+        self._pipe = pipeline
+        self._view = view
+        self._debug = debug
+        self._state = state
 
-    def __init__(self, cfg, canvas, animator, pipeline, dbg,
-                 state: GenerationState,
-                 prompt_provider: Callable[[], str],
-                 notify: Callable[..., None],
-                 max_steps_provider: Callable[[], int],
-                 image_sizes_max_index: int):
-        self.cfg = cfg
-        self.canvas = canvas
-        self.animator = animator
-        self.pipe = pipeline
-        self.dbg = dbg
-        self.state = state
-        self._prompt_provider = prompt_provider
-        self._notify = notify
-        self._max_steps_provider = max_steps_provider
-        self.image_sizes_max_index = image_sizes_max_index
+        self._cycle = 0
+        # Only a finished picture clears this: a failing pipeline has nothing to
+        # do with what is drawn.
+        self._failures_in_a_row = 0
+        self._too_large: Optional[int] = None  # pixels that did not fit into memory
+        self._made_room = False  # whether a first picture was given up since the last picture
 
-        # Generation tracking
-        self._gen_seq = 0
-        self.prev_gen_mask = np.zeros(cfg.ui.image_size, dtype="uint8")
-
-        # Consecutive-failure tracking for exponential backoff.
-        # NOTE: Not reset by reset_canvas() — the pipeline's instability is
-        # independent of canvas state. Only a successful generation clears it.
-        self._consecutive_failures = 0
-        self._max_consecutive_failures = 5
-
-        # Cooperative shutdown for the diffusion thread.
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
-
-        # Synchronisation between diffusion thread and display loop.
-        self._gen_done = threading.Event()
-        self._reset_ack = threading.Event()
-        self._reset_ack.set()
 
     # -- lifecycle ------------------------------------------------------------
 
     def start(self):
-        """Spawn the diffusion daemon thread."""
-        self._thread = threading.Thread(
-            target=self.run, name="diffusion", daemon=True,
-        )
+        """Start the thread."""
+        self._thread = threading.Thread(target=self._run, name="diffusion", daemon=True)
         self._thread.start()
 
-    def stop(self, join_timeout: float = 2.0):
-        """Signal the thread to stop and wait briefly for it to exit."""
+    def request_stop(self):
+        """Tell the thread to end at its next check, without waiting for it."""
         self._stop_event.set()
-        # Unblock any thread waiting on these events so it can observe stop.
-        self._reset_ack.set()
-        self._gen_done.set()
-        if self._thread is not None:
-            logger.info("Waiting for diffusion thread to stop")
-            self._thread.join(timeout=join_timeout)
-            if self._thread.is_alive():
-                logger.warning("Diffusion thread did not stop within timeout")
 
-    def reset_tracking(self):
-        """Clear per-generation tracking on canvas reset."""
-        self._gen_seq = 0
-        self.prev_gen_mask = np.zeros(self.cfg.ui.image_size, dtype="uint8")
+    def stop(self, timeout: float):
+        """Tell the thread to end and wait briefly for it."""
+        self.request_stop()
+        if self._thread is not None:
+            self._thread.join(timeout)
+            if self._thread.is_alive():
+                logger.warning("The models are still running; leaving without them")
+
+    @property
+    def running(self) -> bool:
+        """Whether the thread has been started and has not ended."""
+        return self._thread is not None and self._thread.is_alive()
 
     # -- loop -----------------------------------------------------------------
 
-    def run(self):
-        """Background thread: runs the pipeline whenever strokes are present."""
-        cfg = self.cfg
-        icfg = cfg.inference
-        ucfg = cfg.ui
-        state = self.state
+    def _run(self):
+        """Run a cycle whenever one is requested, until told to stop."""
         while not self._stop_event.is_set():
+            job = self._state.take_job(timeout=_STOP_CHECK_SECONDS)
+            if job is None:
+                continue
+            self._cycle += 1
             try:
-                if state.gen_state != GenState.READY:
-                    time.sleep(1)
-                    continue
-
-                state.gen_state = GenState.GENERATING
-                # Note: thread_error is intentionally NOT cleared here. It is
-                # only cleared on reset/undo so transient pipeline failures
-                # remain visible to the user across subsequent successful runs.
-                self._gen_seq += 1
-                mask_gray = self.canvas.mask.copy()
-
-                plan = decide_crop(
-                    mask_gray, ucfg.image_size,
-                    icfg.crop_pad, icfg.crop_alignment,
-                    icfg.crop_area_threshold, icfg.crop_min_dim,
-                )
-                if plan is None:
-                    logger.debug("Generation skipped: empty mask")
-                    state.gen_state = GenState.IDLE
-                    time.sleep(0.05)
-                    continue
-                logger.info(
-                    "Generation cycle #%s starting: steps=%s use_crop=%s region=%s",
-                    self._gen_seq, state.inference_steps, plan.use_crop, plan.region,
-                )
-
-                init_pil = self.canvas.image
-                control_pil = make_control_image(mask_gray)
-                inference_steps = state.inference_steps
-                state.current_inference_steps = inference_steps
-                kernel = make_dilation_kernel(icfg.mask_dilate)
-
-                def step_cb(s, total_steps, l):
-                    if self._stop_event.is_set():
-                        # Best-effort cancellation: raising here aborts the diffusers loop.
-                        raise _DiffusionCancelled()
-                    if state.gen_state != GenState.RESETTING:
-                        logger.debug("Pipeline step callback: step=%s/%s", s + 1, total_steps)
-                        self.animator.on_step(s, state.current_inference_steps, l)
-                    else:
-                        logger.debug("Skipped step callback due to reset request")
-
-                # Build distance map and inpaint inputs from helpers.
-                dist_inputs = compute_dist_map_inputs(
-                    mask_gray, self.prev_gen_mask, plan, ucfg, kernel,
-                )
-                if dist_inputs is None:
-                    dist_map = None
-                    logger.info("No delta strokes; using global crossfade reveal")
-                else:
-                    dist_map = self.animator.make_dist_map(
-                        dist_inputs.delta_mask, dist_inputs.delta_dilated,
-                        dist_inputs.out_size, dist_inputs.cx, dist_inputs.cy,
-                    )
-
-                ramp_size = (
-                    None if plan.use_crop
-                    else icfg.image_sizes_ramp[state.image_size_index]
-                )
-                inpaint = build_inpaint_inputs(
-                    init_pil, mask_gray, control_pil, plan, kernel,
-                    image_sizes_ramp_size=ramp_size,
-                )
-
-                self.animator.prepare_generation(
-                    plan.region if plan.use_crop else None, dist_map,
-                )
-
-                # Debug artifacts mirror the previous per-branch tags.
-                if plan.use_crop:
-                    cw, ch = inpaint.width, inpaint.height
-                    self.dbg.save_annotated_crop(init_pil, plan.region,
-                        f"steps={inference_steps} size={cw}x{ch}")
-                    self.dbg.save("crop_init", inpaint.init_image)
-                    self.dbg.save("crop_control", inpaint.control_image)
-                    self.dbg.save("crop_mask", inpaint.inpaint_mask)
-                else:
-                    self.dbg.save("full_init", inpaint.init_image)
-                    self.dbg.save("full_control", inpaint.control_image)
-                    self.dbg.save("full_mask", inpaint.inpaint_mask)
-
-                prompt = self._prompt_provider()
-                gen_start_time = time.time()
-                result = self.pipe.run_inpaint(
-                    inpaint.init_image, inpaint.inpaint_mask, inpaint.control_image,
-                    prompt, inference_steps,
-                    width=inpaint.width, height=inpaint.height,
-                    step_callback=step_cb,
-                )
-
-                if state.gen_state == GenState.RESETTING:
-                    logger.info("Reset requested during generation; skipping commit")
-                    self._reset_ack.clear()
-                    self._gen_done.set()
-                    self._reset_ack.wait()
-                    self._gen_done.clear()
-                    time.sleep(0.05)
-                    continue
-
-                if plan.use_crop:
-                    self.dbg.save("crop_result", result)
-                    self.canvas.patch_image(plan.region, result, icfg.crop_feather_px)
-                else:
-                    self.dbg.save("full_result", result)
-                    self.canvas.image = result.resize(ucfg.image_size)
-                    state.image_size_index = min(
-                        state.image_size_index + 1, self.image_sizes_max_index,
-                    )
-
-                final_frame = cv2.resize(
-                    rgb_to_bgr(np.array(self.canvas.image)),
-                    ucfg.present_size, interpolation=cv2.INTER_LINEAR)
-                generation_duration = time.time() - gen_start_time
-                logger.info("Generation inference complete in %.3fs; staging outro", generation_duration)
-                self.animator.start_outro(final_frame, generation_duration)
-                self.animator.wait_for_outro()
-                logger.info("Outro completed")
-                state.gen_state = GenState.READY
-                state.gen_count += 1
-                self.prev_gen_mask = mask_gray.copy()
-
-                # Signal the display loop and wait for it to acknowledge
-                self._reset_ack.clear()
-                self._gen_done.set()
-                self._reset_ack.wait()
-                self._gen_done.clear()
-
-                state.inference_steps = min(
-                    state.inference_steps + icfg.rate_inference_steps_change,
-                    self._max_steps_provider())
-                self._consecutive_failures = 0
-                time.sleep(0.1)
-            except _DiffusionCancelled:
-                logger.info("Diffusion cancelled by stop event")
-                break
+                self._generate(job)
+                self._failures_in_a_row = 0
+            except _CycleDropped:
+                logger.debug("Cycle %s dropped", self._cycle)
+                self._state.settle()
             except Exception as exc:
-                logger.exception("Unhandled exception in diffusion thread")
-                self._consecutive_failures += 1
-                state.thread_error = str(exc)
-                if self._consecutive_failures >= self._max_consecutive_failures:
-                    self._notify(
-                        f"Pipeline failing repeatedly ({self._consecutive_failures}x); see logs",
-                        duration_s=10.0,
-                    )
-                if state.gen_state == GenState.GENERATING:
-                    state.gen_state = GenState.READY
-                if state.gen_state == GenState.RESETTING:
-                    self._gen_done.set()
-                else:
-                    self._gen_done.clear()
-                self._reset_ack.set()
-                # Exponential backoff capped at 4s.
-                backoff = min(0.25 * (2 ** (self._consecutive_failures - 1)), 4.0)
-                self._stop_event.wait(timeout=backoff)
+                logger.exception("Cycle %s failed", self._cycle)
+                self._handle_failure(exc)
+
+    def _handle_failure(self, exc: Exception):
+        """Report a failed cycle, then wait longer after each one in a row."""
+        self._failures_in_a_row += 1
+        message = str(exc) or type(exc).__name__
+        if self._failures_in_a_row >= _FAILURES_BEFORE_WARNING:
+            message = f"Failed {self._failures_in_a_row} times, see the log: {message}"
+        with self._state.lock:
+            # After a clear or undo the user is done with this cycle, and its
+            # error would stay until the next picture, if there is one.
+            if self._state.phase is Phase.GENERATING:
+                self._state.error = message
+            self._state.settle()
+        pause = _FIRST_RETRY_SECONDS * 2 ** (self._failures_in_a_row - 1)
+        self._stop_event.wait(min(pause, _MAX_RETRY_SECONDS))
+
+    # -- one cycle ------------------------------------------------------------
+
+    def _generate(self, job: Job):
+        """Generate one picture, and leave time to show it if another one follows."""
+        drawing, steps = job.drawing, job.quality.steps
+        areas = shown = self._kind.areas(drawing)
+        if not job.quality.full_size:
+            shown = self._kind.areas_at_first(drawing, areas)
+        region, full_size = self._choose_size(job, areas)
+        self._announce_start(job, region, shown)
+
+        inputs = build_inpaint_inputs(drawing, areas, region, full_size, self._cfg.mask_dilate)
+        logger.debug("Cycle %s: steps=%s size=%s region=%s seed=%s",
+                     self._cycle, steps, inputs.size, region, drawing.seed)
+        self._debug.save_cycle(drawing.base, region, inputs, steps)
+
+        def on_step(step, total_steps, preview):
+            self._stop_if_dropped()
+            self._stop_if_outdated(job)
+            self._view.step_finished(step, total_steps, preview)
+
+        started = time.perf_counter()
+        try:
+            result = self._pipe.generate(inputs, drawing.prompt, steps, on_step)
+        except PictureTooLargeError:
+            width, height = inputs.size
+            self._too_large = min(width * height, self._too_large or width * height)
+            raise
+        self._debug.save("result", result)
+        # Without the lock, for which the front end would have to wait.
+        scene = drawing.scene_with(result, region, shown)
+        cover = self._kind.cover(drawing, np.asarray(scene), shown)
+        seconds = time.perf_counter() - started
+
+        with self._state.lock:
+            self._stop_if_dropped()
+            # A variation would replace what was edited, and a first picture can be of half a
+            # stroke. Any other is kept if something was edited, because it is there now.
+            if job.is_variation or job.quality == self._state.fastest:
+                self._stop_if_outdated(job)
+            self._state.finish(job, scene, cover)
+            self._made_room = False
+            self._view.picture_ready(self._state.drawing.picture, seconds)
+        logger.debug("Cycle %s finished in %.3f s", self._cycle, seconds)
+
+        self._wait_until_shown(job)
+        self._state.settle()
+
+    def _choose_size(self, job: Job, areas: Areas) -> tuple[Optional[Region], Size]:
+        """The part to generate and the size of a full picture, within the memory there is."""
+        cfg = self._cfg
+        region = crop_around(job.drawing.strokes, areas.painted, cfg)
+        if region is not None:
+            x1, y1, x2, y2 = region
+            if not self._fits((x2 - x1, y2 - y1)):
+                region = None
+        size = cfg.image_size if job.quality.full_size else cfg.quickest_size
+        if not self._fits(size):
+            width, height = cfg.image_size
+            size = cfg.scaled_size(
+                math.sqrt(_SHARE_AFTER_FAILURE * self._too_large / (width * height)))
+        return region, size
+
+    def _fits(self, size: Size) -> bool:
+        return self._too_large is None or size[0] * size[1] < self._too_large
+
+    def _announce_start(self, job: Job, region: Optional[Region], shown: Areas):
+        """Tell the front end what is generated, and where something new is drawn.
+
+        The picture will only change what is *shown* of it.
+        """
+        added, news = new_strokes(job.drawing), (None, None)
+        if added.any():
+            answer = cv2.min(self._kind.answer(job.drawing, added), shown.painted)
+            news = cut(added, region), cut(answer, region)
+        # Without the lock: the front end may prepare its animation in here, and
+        # its display would have to wait for that.
+        self._view.generation_started(
+            region, *news, varied_strokes=job.drawing.strokes if job.is_variation else None)
+
+    def _wait_until_shown(self, job: Job):
+        """Give the front end time to show the picture before another one replaces it.
+
+        A better one of the same strokes need not wait, nor does something new.
+        """
+        while (self._state.varies_next
+               and not self._view.wait_until_shown(_SHOWN_CHECK_SECONDS)):
+            self._stop_if_dropped()
+            if self._state.is_outdated(job):
+                return
+
+    def _stop_if_dropped(self):
+        """End the cycle after a clear, an undo, or the like, or because the engine stops."""
+        if self._stop_event.is_set() or self._state.phase is Phase.RESETTING:
+            raise _CycleDropped
+
+    def _stop_if_outdated(self, job: Job):
+        """End the cycle to make room for something newer.
+
+        A cycle at the fastest quality only makes room for the rest of its own stroke, once
+        that is drawn, and never twice in a row. Otherwise someone who keeps drawing would
+        never see a picture.
+        """
+        if not self._state.is_outdated(job):
+            return
+        if job.quality == self._state.fastest:
+            if self._made_room or not self._state.misses_half_a_stroke():
+                return
+            self._made_room = True
+        raise _CycleDropped

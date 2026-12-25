@@ -1,0 +1,6 @@
+* text=auto
+
+# cmd.exe can miss the labels in a batch file that has Unix line endings, and a shell
+# cannot read a script that has those of Windows.
+*.bat text eol=crlf
+*.sh text eol=lf

@@ -7,24 +7,39 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+.pytest_cache/
+.ruff_cache/
+.coverage
 
 # Virtual environments
 .venv/
 venv/
 env/
 
-# Model weights (too large for git)
+# Your own settings; config.example.toml shows what they can be
+config.toml
+
+# Model weights (too large for git). Earlier versions had them in the project's own folder
+/models/
 stable-diffusion-v1-5/
 sd-controlnet-scribble/
-
-# HuggingFace cache (auto-downloaded models e.g. TAESD)
 .cache/
 
-# Saved images
+# Caches and temporary files of setup and of the model libraries
+/.runtime/
+
+# Saved images. Earlier versions put them into the project's own folder
+/saved/
 saved_image_*.png
+
+# Your last drawings, for the next start
+/drawings/
 
 # Runtime logs
 logs/
+
+# Debug images
+debug_output/
 
 # IDE / OS
 .vscode/

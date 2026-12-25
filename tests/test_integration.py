@@ -1,908 +1,1085 @@
-"""Integration tests for App lifecycle, GenState transitions, and thread error handling.
+"""App behaviour that needs no running display loop: input, notices, saving, exit."""
 
-These tests use the mock pipelines from conftest.py to run without GPU or display.
-"""
-
-import numpy as np
-import threading
-import time
-import pytest
+import sys
+from dataclasses import replace
 
 import cv2
+import numpy as np
+import pytest
+from PIL import Image
 
-from cv_scribble_diffusion.config import AppConfig, UIConfig, InferenceConfig, RevealConfig
-from cv_scribble_diffusion.app.app import App, GenState, _CLOSING_NOTICE
+from conftest import (
+    MockPipeline,
+    button_point,
+    canvas_point,
+    click,
+    drag,
+    draw,
+    full_size_config,
+    move,
+    press,
+    prompt_point,
+    release,
+    slider_point,
+    small_config,
+    strokes,
+    type_keys,
+    wait_until,
+)
+from cv_scribble_diffusion.app import app as app_module
+from cv_scribble_diffusion.app import input_controller
+from cv_scribble_diffusion.app.app import App
+from cv_scribble_diffusion.generation.state import Mode, Phase
+from cv_scribble_diffusion.ui.reveal.styles import STYLES
+from cv_scribble_diffusion.ui.text import text_size
+from cv_scribble_diffusion.ui.windowing import Screen
 
-
-def _make_cfg():
-    return AppConfig(
-        ui=UIConfig(image_size=(64, 64), present_size=(64, 64), interp_fps=30),
-        inference=InferenceConfig(
-            min_inference_steps=2,
-            max_inference_steps=4,
-            rate_inference_steps_change=2,
-            image_sizes_ramp=((64, 64),),
-        ),
-        # Bypass outro animation so async_diffusion doesn't block on display loop.
-        reveal=RevealConfig(reveal_outro_alpha=0),
-    )
+CTRL_A, BACKSPACE, TAB, ENTER, ESC = 1, 8, 9, 13, 27
+CTRL_L, CTRL_N, CTRL_R, CTRL_T, CTRL_Z = 12, 14, 18, 20, 26
+UP, DOWN = 2490368, 2621440  # as Windows reports them
 
 
 @pytest.fixture
-def app(monkeypatch, patch_cv_window, mock_pipeline_cls):
-    """Create an App with mocked pipeline and OpenCV window."""
-    monkeypatch.setattr("cv_scribble_diffusion.app.app.DiffusionPipeline", mock_pipeline_cls)
-    return App(_make_cfg())
+def clock(monkeypatch):
+    """Time as the app sees it, moved by the test."""
+    class Clock:
+        now = 1000.0
+
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: Clock.now)
+    return Clock
+
+
+def _give_picture(app, colour=(200, 40, 30)):
+    """Show a picture of that colour, as if the engine had painted it."""
+    state = app.engine._state
+    picture = Image.new("RGB", state.drawing.picture.size, colour)
+    state.drawing = replace(state.drawing, picture=picture)
+
+
+def _click_button(app, action):
+    click(app, *button_point(app, action))
+
+
+def _report_double_click(app, x, y):
+    app.input.handle_mouse(cv2.EVENT_LBUTTONDBLCLK, x, y, cv2.EVENT_FLAG_LBUTTON, None)
+
+
+# How each window system reports the second press of a double-click.
+SECOND_PRESS = {
+    "Windows and Qt": [_report_double_click],
+    "GTK": [press, _report_double_click],
+    "macOS": [press],
+}
+
+
+@pytest.fixture(params=SECOND_PRESS.values(), ids=SECOND_PRESS)
+def double_click(request):
+    def run(app, x, y):
+        click(app, x, y)
+        for report in request.param:
+            report(app, x, y)
+        release(app, x, y)
+
+    return run
+
+
+# -- window -------------------------------------------------------------------
+
+@pytest.mark.parametrize("wanted, scale", [(0.0, 2.0), (1.5, 1.5)])
+def test_window_is_as_large_as_the_screen_or_the_settings_say(
+        monkeypatch, patch_cv_window, wanted, scale):
+    screen = Screen(0, 0, 3840, 2080, frame=(26, 71), scale=2.0)
+    opened = []
+    monkeypatch.setattr(app_module, "read_screen", lambda: screen)
+    monkeypatch.setattr(app_module, "open_window", lambda *args: opened.append(args))
+    cfg = full_size_config()
+    cfg.ui.window_scale = wanted
+
+    app = App(cfg, MockPipeline())
+
+    assert app.ui.scale == scale
+    assert opened == [("Scribble Diffusion", app.ui.window_size, screen, app.ui.look.room)]
+    draw(app, (int(100 * scale), int(50 * scale)))  # in pixels of the window
+    ys, xs = np.nonzero(strokes(app))
+    assert abs(ys.mean() - 50) <= 1 and abs(xs.mean() - 100) <= 1
+
+
+def _welcome(app):
+    """The words that show on the canvas now."""
+    lines, strength = app._welcome(app.engine.status.can_undo)
+    return lines if strength > 0 else []
+
+
+def test_empty_canvas_says_what_to_do(clock, app):
+    assert _welcome(app)[0] == "Draw something"
+    assert not any("Undo" in line for line in _welcome(app))
+    draw(app, (8, 10))
+    move(app, *button_point(app, "clear"))
+    clock.now += 1
+    assert _welcome(app) == []
+    app.perform("clear", source="Test")
+    clock.now += 1
+    assert "Undo brings back" in _welcome(app)[-1]
+
+
+def test_words_on_the_canvas_make_way_for_the_mouse(clock, app):
+    _welcome(app)
+    canvas, button = canvas_point(app, 30, 30), button_point(app, "vary")
+    for place, strength in ((canvas, 0.0), (button, 1.0), (canvas, 0.0)):
+        move(app, *place)
+        clock.now += 0.1
+        assert 0 < app._welcome(False)[1] < 1
+        clock.now += 0.3
+        assert app._welcome(False)[1] == strength
+
+
+def test_words_do_not_change_while_they_fade_away(clock, app):
+    words = _welcome(app)
+    assert words
+    press(app, *canvas_point(app, 8, 10))
+    app._hand_over_ink()
+    clock.now += 0.1
+    assert app.engine.status.can_undo and _welcome(app) == words
+    clock.now += 0.3
+    assert _welcome(app) == []
+
+
+def test_mouse_that_left_the_window_is_forgotten(app, monkeypatch):
+    left = []
+    monkeypatch.setattr(app_module, "mouse_left", lambda _name: bool(left))
+    place = button_point(app, "vary")
+    for is_told, has_left, stays in ((False, True, True), (True, False, True),
+                                     (True, True, False)):
+        app._sees_mouse_leave = is_told
+        left[:] = [1] * has_left
+        move(app, *place)
+        app._notice_mouse_leaving()
+        assert (app.mouse_at == place) == (app.button_help.pointed_at == "vary") == stays
+
+
+def test_welcome_is_on_the_screen_until_the_mouse_is_there(clock, app):
+    x1, y1, x2, y2 = app.ui.canvas_area
+    middle = np.s_[y1 + 12:y2 - 12, x1 + 2:x2 - 2]
+    assert np.any(app._compose_frame()[middle])
+    move(app, *canvas_point(app, 30, 30))
+    clock.now += 1
+    assert not np.any(app._compose_frame()[middle])
+
+
+# -- help for the buttons -------------------------------------------------------
+
+def test_button_is_explained_when_the_mouse_rests_on_it(app, clock):
+    move(app, *button_point(app, "vary"))
+    assert app.button_help.action is None  # it could be on its way to another one
+    clock.now += 0.6
+    assert app.button_help.action == "vary"
+    x, y = button_point(app, "vary")
+    beside = np.s_[y - 5:y + 5, app.ui.stage_area[2] - 200:app.ui.stage_area[2] - 10]
+    draw(app, (30, 30))  # or the name of the button would be there
+    move(app, *canvas_point(app, 30, 30))
+    move(app, x, y)
+    clock.now += 0.6
+    assert app._compose_frame()[beside].max() > 200
+    move(app, *canvas_point(app, 8, 10))
+    assert app.button_help.action is None
+    assert app._compose_frame()[beside].max() < 60
+
+
+def test_button_lights_up_as_soon_as_the_mouse_is_on_it(app, clock):
+    move(app, *button_point(app, "vary"))
+    assert app.button_help.pointed_at == "vary" == app._controls(app.engine.status).hovered
+    move(app, *canvas_point(app, 8, 10))
+    assert app.button_help.pointed_at is None
+    move(app, *button_point(app, "vary"))
+    clock.now += 6  # nobody says that the mouse left the window
+    assert app.button_help.pointed_at is None
+
+
+def test_every_button_needs_a_rest_of_its_own(app, clock):
+    move(app, *button_point(app, "vary"))
+    clock.now += 0.6
+    move(app, *button_point(app, "new"))
+    assert app.button_help.action is None
+
+
+def test_help_ends_although_nobody_says_that_the_mouse_left(app, clock):
+    move(app, *button_point(app, "vary"))
+    clock.now += 6
+    assert app.button_help.action is None
+    move(app, *button_point(app, "vary"))
+    assert app.button_help.action == "vary"
+
+
+def test_help_does_not_come_back_after_a_press(app, clock):
+    move(app, *button_point(app, "mask"))
+    clock.now += 0.6
+    _click_button(app, "mask")
+    move(app, *button_point(app, "mask"))
+    clock.now += 1
+    assert app.button_help.action is None
+    move(app, *button_point(app, "save"))
+    clock.now += 0.6
+    assert app.button_help.action == "save"
+
+
+# -- drawing ------------------------------------------------------------------
+
+def test_dot_asks_for_a_picture(app):
+    assert app.engine.status.phase is Phase.IDLE
+    draw(app, (8, 10))
+    assert app.engine.status.phase is Phase.READY
+    assert strokes(app)[10, 8]
+
+
+def test_line_reaches_the_point_where_the_button_is_released(app):
+    """The mouse can move on between the last report and the release."""
+    press(app, *canvas_point(app, 8, 10))
+    release(app, *canvas_point(app, 40, 10))
+    assert np.all(strokes(app)[10, 8:41])
+
+
+def test_stroke_goes_on_to_the_canvas_edge_and_ends_there(app):
+    press(app, *canvas_point(app, 30, 10))
+    drag(app, *canvas_point(app, -20, 10))
+    assert not app.brush.drawing
+    assert np.all(strokes(app)[10, 0:31])
+
+    # Coming back without a new press does not draw on.
+    before = strokes(app)
+    drag(app, *canvas_point(app, 40, 40))
+    release(app, *canvas_point(app, 40, 40))
+    assert np.array_equal(strokes(app), before)
+
+
+def test_stroke_ends_when_the_release_was_not_reported(app):
+    """macOS says nothing about a button that is released outside the window."""
+    press(app, *canvas_point(app, 8, 10))
+    drag(app, *canvas_point(app, 20, 10))
+    move(app, *canvas_point(app, 40, 40))
+    assert not app.brush.drawing
+    assert strokes(app)[10, 20]  # what was drawn is kept
+    assert not strokes(app)[30:].any()  # and no line goes to where the mouse came back
+
+
+def test_stroke_is_kept_when_its_end_was_missed(app):
+    press(app, *canvas_point(app, 8, 10))
+    press(app, *canvas_point(app, 40, 40))
+    release(app, *canvas_point(app, 40, 40))
+    assert strokes(app)[10, 8] and strokes(app)[40, 40]
+    app.perform("undo", source="Test")
+    assert strokes(app)[10, 8] and not strokes(app)[40, 40]
+
+
+def test_quick_second_click_draws_a_line(app):
+    draw(app, (8, 10))
+    _report_double_click(app, *canvas_point(app, 8, 30))
+    drag(app, *canvas_point(app, 50, 30))
+    release(app, *canvas_point(app, 50, 30))
+
+    assert strokes(app)[30, 45]
+    app.perform("undo", source="Test")
+    assert not strokes(app)[30, 45]
+    assert strokes(app)[10, 8]
+
+
+def test_two_quick_clicks_on_a_button_count_twice(app, double_click):
+    for x in (8, 30, 52):
+        draw(app, (x, 10))
+    double_click(app, *button_point(app, "undo"))
+    assert strokes(app)[10, 8] and not strokes(app)[:, 20:].any()
+
+
+# -- undo and clear -----------------------------------------------------------
+
+def test_undo_removes_the_last_stroke_only(app):
+    draw(app, (8, 10))
+    draw(app, (40, 10))
+    app.perform("undo", source="Test")
+    assert strokes(app)[10, 8]
+    assert not strokes(app)[10, 40]
+    assert app.engine.status.phase is Phase.READY
+
+
+def test_stroke_that_reached_the_engine_in_parts_is_one_step(app):
+    """The display loop hands over the ink of every frame."""
+    press(app, *canvas_point(app, 8, 10))
+    for x in (20, 30, 40):
+        app._hand_over_ink()
+        drag(app, *canvas_point(app, x, 10))
+    release(app, *canvas_point(app, 40, 10))
+    assert np.all(strokes(app)[10, 8:41])
+    app.perform("undo", source="Test")
+    assert not strokes(app).any()
+
+
+def test_undo_during_a_stroke_removes_that_stroke(app):
+    draw(app, (8, 10))
+    press(app, *canvas_point(app, 40, 10))
+    app.perform("undo", source="Test")
+    assert not app.brush.drawing
+    release(app, *canvas_point(app, 40, 10))
+    assert strokes(app)[10, 8]
+    assert not strokes(app)[10, 40]
+
+
+def test_clear_during_a_stroke_ends_that_stroke(app):
+    press(app, *canvas_point(app, 8, 10))
+    app.perform("clear", source="Test")
+    drag(app, *canvas_point(app, 40, 10))
+    release(app, *canvas_point(app, 40, 10))
+    assert not strokes(app).any()
+
+
+def test_clear_drops_everything_at_once(app):
+    draw(app, (8, 10))
+    app.perform("clear", source="Test")
+    assert not strokes(app).any()
+    assert app.engine.status.phase is Phase.IDLE
+
+
+@pytest.mark.parametrize("action", ["undo", "clear"])
+def test_stroke_that_was_still_being_drawn_is_not_lost(app, action):
+    press(app, *canvas_point(app, 8, 10))
+    app.perform(action, source="Test")
+    assert not strokes(app).any()
+    app.perform("redo" if action == "undo" else "undo", source="Test")
+    assert strokes(app)[10, 8]
+
+
+def test_undo_brings_back_the_prompt_in_the_field(app):
+    before = app.prompt.text
+    draw(app, (8, 10))
+    click(app, *prompt_point(app))
+    type_keys(app, CTRL_A, *"neon city", ENTER)
+    app.perform("undo", source="Test")
+    assert app.prompt.text == app.prompt.info().text == app.engine.drawing.prompt == before
+    app.perform("redo", source="Test")
+    assert app.prompt.text == app.engine.drawing.prompt == "neon city"
+
+
+# -- colours and eraser ---------------------------------------------------------
+
+RED = (216, 53, 43)
+
+
+def _colour_at(app, x, y):
+    return tuple(app.engine.drawing.colours[y, x])
+
+
+def test_stroke_gets_the_colour_that_was_taken(app):
+    draw(app, (8, 10))
+    _click_button(app, "colour_1")
+    draw(app, (30, 10))
+    _click_button(app, "auto")
+    draw(app, (50, 10))
+    assert _colour_at(app, 30, 10) == (*RED, 255)
+    assert _colour_at(app, 8, 10) == _colour_at(app, 50, 10) == (0, 0, 0, 0)
+
+
+def test_arrow_keys_go_through_the_tools_and_stop_at_the_ends(app):
+    seen = []
+    for key in [UP] + [DOWN] * 13 + [UP]:
+        type_keys(app, key)
+        seen.append(app.brush.tool.action)
+    colours = [f"colour_{number}" for number in range(1, 11)]
+    assert seen == ["auto", *colours, "eraser", "eraser", "eraser", "colour_10"]
+
+
+def test_arrow_keys_take_no_tool_that_nobody_can_see(patch_cv_window):
+    cfg = small_config()
+    cfg.ui.show_palette = False
+    app = App(cfg, MockPipeline())
+    type_keys(app, DOWN)
+    assert app.brush.tool.action == "auto"
+
+
+def test_new_tool_does_not_change_a_stroke_that_is_being_drawn(app):
+    press(app, *canvas_point(app, 8, 10))
+    type_keys(app, DOWN)
+    drag(app, *canvas_point(app, 40, 10))
+    release(app, *canvas_point(app, 40, 10))
+    assert strokes(app)[10, 8] and _colour_at(app, 8, 10) == (0, 0, 0, 0)
+    assert not strokes(app)[10, 40]
+
+
+def test_eraser_removes_strokes_and_one_undo_brings_them_back(app):
+    for x in (8, 32, 56):
+        draw(app, (x, 40))
+    before = strokes(app)
+    _click_button(app, "eraser")
+    press(app, *canvas_point(app, 32, 4))  # it meets the stroke later
+    app._hand_over_ink()
+    for y in (12, 36, 44, 60):
+        drag(app, *canvas_point(app, 32, y))
+        app._hand_over_ink()
+    release(app, *canvas_point(app, 32, 60))
+    assert [bool(strokes(app)[40, x]) for x in (8, 32, 56)] == [True, False, True]
+    app.perform("undo", source="Test")
+    assert strokes(app) is before
+
+
+def test_eraser_that_meets_nothing_says_so_and_is_no_step(app):
+    draw(app, (56, 56))
+    before = app.engine.drawing
+    app.perform("eraser", source="Test")
+    draw(app, (10, 10), (30, 10))
+    assert app.engine.drawing is before
+    assert "Nothing to erase here" in app.notice
+
+
+def test_erasing_the_last_stroke_says_how_to_get_it_back(app):
+    draw(app, (8, 10))
+    app.perform("eraser", source="Test")
+    draw(app, (8, 10))
+    assert not strokes(app).any()
+    assert "Undo" in app.notice
+    app.perform("undo", source="Test")
+    assert strokes(app)[10, 8]
+
+
+def test_undo_during_erasing_takes_that_back(app):
+    draw(app, (8, 10))
+    before = strokes(app)
+    app.perform("eraser", source="Test")
+    press(app, *canvas_point(app, 8, 10))
+    app.perform("undo", source="Test")
+    assert strokes(app) is before
+
+
+def _canvas(app):
+    x1, y1, x2, y2 = app.ui.canvas_area
+    return app._compose_frame()[y1:y2, x1:x2]
 
 
 @pytest.fixture
-def failing_app(monkeypatch, patch_cv_window, failing_pipeline_cls):
-    """Create an App whose pipeline fails on first generation."""
-    monkeypatch.setattr("cv_scribble_diffusion.app.app.DiffusionPipeline", failing_pipeline_cls)
-    return App(_make_cfg())
-
-
-def _run_one_generation(app, timeout=10):
-    """Start async_diffusion as a daemon, wait for one cycle, then stop the thread."""
-    done = threading.Event()
-    original_set = app._gen_done.set
-
-    def patched_set():
-        original_set()
-        done.set()
-
-    app._gen_done.set = patched_set
-    app._reset_ack.set()
-
-    t = threading.Thread(target=app.async_diffusion, daemon=True)
-    t.start()
-
-    # Wait for either successful completion (_gen_done) or error (_thread_error)
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if done.is_set() or app._thread_error is not None:
-            break
-        time.sleep(0.01)
-
-    # Acknowledge so the thread can finish post-generation bookkeeping
-    app._gen_done.clear()
-    app._reset_ack.set()
-    # Allow thread to complete step ramp and reach its sleep
-    time.sleep(0.15)
-
-    # Stop the thread to prevent it leaking into subsequent tests.
-    app._stop_event.set()
-    t.join(timeout=2)
-
-
-def _canvas_point(app, x=8, y=10):
-    return app.ui.canvas_x_offset + x, app.ui.canvas_y_offset + y
-
-
-def _prompt_point(app, x=12, y=12):
-    x1, y1, _x2, _y2 = app.ui.prompt_box_rect
-    return x1 + x, y1 + y
-
-
-def _replace_prompt(app, text):
-    app.prompt.begin_edit(0)
-    app.prompt.draft = ""
-    app.prompt.cursor = 0
-    for ch in text:
-        app._handle_keypress(ord(ch))
-    app._handle_keypress(13)
-
-
-# -- GenState transitions ----------------------------------------------------
-
-def test_app_creates_window_with_configured_borderless_flag(monkeypatch, patch_cv_window, mock_pipeline_cls):
-    captured = {}
-    cfg = _make_cfg()
-    cfg.ui.borderless_window = False
-    monkeypatch.setattr("cv_scribble_diffusion.app.app.DiffusionPipeline", mock_pipeline_cls)
-
-    def fake_create_app_window(window_name, window_size, borderless=True):
-        captured["window_name"] = window_name
-        captured["window_size"] = window_size
-        captured["borderless"] = borderless
-        return False
-
-    monkeypatch.setattr("cv_scribble_diffusion.app.app.create_app_window", fake_create_app_window)
-    App(cfg)
-
-    assert captured == {
-        "window_name": cfg.ui.window_name,
-        "window_size": cfg.ui.window_size,
-        "borderless": False,
-    }
-
-
-def test_initial_state_is_idle(app):
-    assert app._gen_state == GenState.IDLE
-
-
-def test_drawing_transitions_idle_to_ready(app):
-    x, y = _canvas_point(app)
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, x, y, 0, None)
-    assert app._gen_state == GenState.READY
-
-
-def test_drawing_resets_inference_steps_to_min(app):
-    app._inference_steps = 10
-    x, y = _canvas_point(app)
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, x, y, 0, None)
-    assert app._inference_steps == app.cfg.inference.min_inference_steps
-
-
-def test_click_without_mousemove_draws_brush_sized_point(app):
-    app.canvas.set_brush_thickness(10)
-    x, y = _canvas_point(app, 24, 24)
-
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, x, y, 0, None)
-    app.mouse_callback(cv2.EVENT_LBUTTONUP, x, y, 0, None)
-
-    ys, xs = np.nonzero(app.canvas.mask)
-    assert xs.size > 1
-    width = xs.max() - xs.min() + 1
-    height = ys.max() - ys.min() + 1
-    assert width >= app.canvas.brush_stroke_thickness
-    assert height >= app.canvas.brush_stroke_thickness
-
-
-def test_mouseup_commits_final_segment_without_waiting_for_display_loop(app):
-    app.canvas.set_brush_thickness(8)
-    x1, y1 = _canvas_point(app, 10, 10)
-    x2, y2 = _canvas_point(app, 40, 10)
-
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, x1, y1, 0, None)
-    app.canvas.commit_active_to_mask()
-    mask_after_initial_point = app.canvas.mask.copy()
-    app.mouse_callback(cv2.EVENT_MOUSEMOVE, x2, y2, 0, None)
-    app.mouse_callback(cv2.EVENT_LBUTTONUP, x2, y2, 0, None)
-
-    assert np.count_nonzero(app.canvas.mask) > np.count_nonzero(mask_after_initial_point)
-    assert app.canvas.drawing is False
-    assert app.canvas.has_active_strokes is False
-    assert not np.any(app.canvas.mask_active)
-
-
-def test_stroke_stops_when_cursor_leaves_canvas(app):
-    # Start inside the canvas.
-    x, y = _canvas_point(app)
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, x, y, 0, None)
-    assert app.canvas.drawing is True
-
-    # Move outside canvas bounds (left margin) while still pressed.
-    app.mouse_callback(cv2.EVENT_MOUSEMOVE, 5, 50, 0, None)
-    assert app.canvas.drawing is False
-
-    # Re-entering without a new press should not resume drawing.
-    reenter_x, reenter_y = _canvas_point(app, 13, 15)
-    app.mouse_callback(cv2.EVENT_MOUSEMOVE, reenter_x, reenter_y, 0, None)
-    assert app.canvas.drawing is False
-
-
-def test_stroke_preserved_when_cursor_leaves_canvas(app):
-    import numpy as np
-    # Start drawing inside the canvas.
-    x, y = _canvas_point(app)
-    move_x, move_y = _canvas_point(app, 18, 20)
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, x, y, 0, None)
-    app.mouse_callback(cv2.EVENT_MOUSEMOVE, move_x, move_y, 0, None)
-
-    # Commit active strokes so they land in the persistent mask.
-    app.canvas.commit_active_to_mask()
-    mask_before = app.canvas.mask.copy()
-    assert np.count_nonzero(mask_before) > 0, "Stroke should be in persistent mask"
-
-    # Move outside canvas bounds—stroke should be committed, not discarded.
-    app.mouse_callback(cv2.EVENT_MOUSEMOVE, 5, 50, 0, None)
-
-    # Pixels drawn before leaving canvas must still be present.
-    assert np.array_equal(app.canvas.mask >= mask_before, np.ones_like(mask_before, dtype=bool)), \
-        "Leaving canvas must not erase previously committed strokes"
-
-def test_exit_requires_confirmation_click(app, monkeypatch):
-    monkeypatch.setattr(app.ui, "hit_test", lambda _x, _y: "exit")
-
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, 5, 5, 0, None)
-    assert app.exit_triggered is False
-    assert app._exit_confirm_stage == 1
-    assert app._exit_confirm_until > 0
-
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, 5, 5, 0, None)
-    assert app.exit_triggered is True
-    assert app._current_ui_notice() == _CLOSING_NOTICE
-
-
-def test_escape_requires_confirmation(app):
-    app._handle_keypress(27)
-    assert app.exit_triggered is False
-    assert app._exit_confirm_stage == 1
-
-    app._handle_keypress(27)
-    assert app.exit_triggered is True
-    assert app._current_ui_notice() == _CLOSING_NOTICE
-
-
-def test_show_closing_frame_renders_shutdown_notice(app, monkeypatch):
-    captured = {}
-
-    def fake_compose(display_frame, canvas_notice=None):
-        captured["display_shape"] = display_frame.shape
-        captured["canvas_notice"] = canvas_notice
-        width, height = app.cfg.ui.window_size
-        return np.zeros((height, width, 3), dtype=np.uint8)
-
-    def fake_imshow(window_name, frame):
-        captured["window_name"] = window_name
-        captured["frame_shape"] = frame.shape
-
-    monkeypatch.setattr(app, "_compose_window_frame", fake_compose)
-    monkeypatch.setattr(cv2, "imshow", fake_imshow)
-    monkeypatch.setattr(cv2, "waitKeyEx", lambda _delay: -1)
-
-    display_frame = np.zeros((*app.cfg.ui.present_size, 3), dtype=np.uint8)
-    app._show_closing_frame(display_frame)
-
-    assert captured["canvas_notice"] == _CLOSING_NOTICE
-    assert captured["display_shape"] == display_frame.shape
-    assert captured["window_name"] == app.cfg.ui.window_name
-    assert captured["frame_shape"] == (app.cfg.ui.window_size[1], app.cfg.ui.window_size[0], 3)
-
-
-def test_exit_confirmation_can_be_confirmed_across_inputs(app, monkeypatch):
-    monkeypatch.setattr(app.ui, "hit_test", lambda _x, _y: "exit")
-
-    app._handle_keypress(27)
-    assert app.exit_triggered is False
-
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, 5, 5, 0, None)
-    assert app.exit_triggered is True
-
-
-def test_exit_confirmation_cancelled_by_other_action(app):
-    app._handle_keypress(27)
-    assert app._exit_confirm_stage == 1
-
-    app._handle_keypress(9)  # Tab toggles mask visibility
-    assert app.exit_triggered is False
-    assert app._exit_confirm_stage == 0
-    assert app._exit_confirm_until == 0.0
-
-
-def test_exit_confirmation_stage_resets_after_timeout(app, monkeypatch):
-    monkeypatch.setattr(app.ui, "hit_test", lambda _x, _y: "exit")
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, 5, 5, 0, None)
-    assert app._exit_confirm_stage == 1
-
-    # Expire the stage window and click again: should re-arm at stage 1.
-    app._exit_confirm_until = 0.0
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, 5, 5, 0, None)
-    assert app.exit_triggered is False
-    assert app._exit_confirm_stage == 1
-
-
-# -- prompt editing ----------------------------------------------------------
-
-def test_prompt_box_click_focuses_editor(app):
-    x, y = _prompt_point(app)
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, x, y, 0, None)
-    assert app.prompt.editing is True
-
-
-def test_prompt_enter_commits_keyboard_text(app):
-    _replace_prompt(app, "neon city")
-    assert app.prompt.committed() == "neon city"
-    assert app.prompt.editing is False
-
-
-def test_prompt_escape_cancels_without_arming_exit(app):
-    original_prompt = app.prompt.committed()
-    app.prompt.begin_edit(0)
-    app.prompt.insert_char("x")
-
-    app._handle_keypress(27)
-
-    assert app.prompt.committed() == original_prompt
-    assert app.prompt.editing is False
-    assert app.exit_triggered is False
-    assert app._exit_confirm_stage == 0
-
-
-def test_prompt_input_is_capped_at_configured_max(app):
-    max_chars = app.cfg.ui.prompt_max_chars
-    app.prompt.begin_edit(0)
-    app.prompt.draft = ""
-    app.prompt.cursor = 0
-
-    for _ in range(max_chars + 5):
-        app._handle_keypress(ord("x"))
-
-    assert len(app.prompt.draft) == max_chars
-    assert app.prompt.cursor == max_chars
-
-
-def test_prompt_editing_supports_cursor_backspace_and_delete(app):
-    _replace_prompt(app, "abcd")
-    app.prompt.begin_edit(2)
-
-    app._handle_keypress(8)  # Backspace removes b
-    assert app.prompt.draft == "acd"
-    assert app.prompt.cursor == 1
-
-    app._handle_keypress(2555904)  # Right arrow to c|d
-    app._handle_keypress(3014656)  # Delete removes d
-    assert app.prompt.draft == "ac"
-    assert app.prompt.cursor == 2
-
-
-def test_prompt_cleaning_removes_newlines_and_non_ascii(app):
-    dirty = "line one\nline two caf\u00e9"
-    cleaned = app.prompt.clean_text(dirty)
-    assert cleaned == "line one line two caf"
-
-
-def test_prompt_home_end_keys_move_cursor(app):
-    _replace_prompt(app, "abcdef")
-    app.prompt.begin_edit(3)
-
-    app._handle_keypress(2359296)  # Home
-    assert app.prompt.cursor == 0
-
-    app._handle_keypress(2293760)  # End
-    assert app.prompt.cursor == len(app.prompt.draft)
-
-
-def test_prompt_ctrl_a_selects_all_and_typing_replaces(app):
-    _replace_prompt(app, "neon city")
-    app.prompt.begin_edit(0)
-
-    app._handle_keypress(1)  # Ctrl+A
-    assert app.prompt.selection_bounds() == (0, len("neon city"))
-
-    app._handle_keypress(ord("x"))
-    assert app.prompt.draft == "x"
-    assert app.prompt.cursor == 1
-    assert app.prompt.selection_bounds() is None
-
-
-def test_prompt_selected_text_can_be_deleted_with_backspace_or_delete(app):
-    _replace_prompt(app, "abcdef")
-    app.prompt.begin_edit(0)
-    app.prompt.cursor = 4
-    app.prompt.selection_anchor = 1
-
-    app._handle_keypress(8)
-    assert app.prompt.draft == "aef"
-    assert app.prompt.cursor == 1
-    assert app.prompt.selection_bounds() is None
-
-    app.prompt.cursor = 3
-    app.prompt.selection_anchor = 1
-    app._handle_keypress(3014656)  # Delete
-    assert app.prompt.draft == "a"
-    assert app.prompt.cursor == 1
-    assert app.prompt.selection_bounds() is None
-
-
-def test_prompt_arrow_keys_collapse_selection(app):
-    _replace_prompt(app, "abcdef")
-    app.prompt.begin_edit(0)
-    app.prompt.cursor = 5
-    app.prompt.selection_anchor = 2
-
-    app._handle_keypress(2424832)  # Left arrow
-    assert app.prompt.cursor == 2
-    assert app.prompt.selection_bounds() is None
-
-    app.prompt.cursor = 1
-    app.prompt.selection_anchor = 4
-    app._handle_keypress(2555904)  # Right arrow
-    assert app.prompt.cursor == 4
-    assert app.prompt.selection_bounds() is None
-
-
-def test_prompt_double_click_selects_all(app):
-    _replace_prompt(app, "blue lake")
-    x, y = _prompt_point(app)
-
-    app.mouse_callback(cv2.EVENT_LBUTTONDBLCLK, x, y, 0, None)
-
-    assert app.prompt.editing is True
-    assert app.prompt.selection_bounds() == (0, len("blue lake"))
-
-
-def test_prompt_mouse_drag_selects_and_replaces_text(app, monkeypatch):
-    _replace_prompt(app, "crystal forest")
-    monkeypatch.setattr(
-        app.ui, "prompt_cursor_index",
-        lambda text, x, cursor, max_chars: 0 if x < 50 else len(text),
-    )
-    x1, y1, _x2, _y2 = app.ui.prompt_box_rect
-    y = y1 + 12
-
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, x1 + 1, y, 0, None)
-    app.mouse_callback(cv2.EVENT_MOUSEMOVE, 100, y, 0, None)
-    app.mouse_callback(cv2.EVENT_LBUTTONUP, 100, y, 0, None)
-
-    assert app.prompt.selection_bounds() == (0, len("crystal forest"))
-
-    for ch in "mist":
-        app._handle_keypress(ord(ch))
-    assert app.prompt.draft == "mist"
-    assert app.prompt.selection_bounds() is None
-
-
-def test_prompt_replacing_selection_can_edit_at_character_limit(app):
-    max_chars = app.cfg.ui.prompt_max_chars
-    app.prompt.begin_edit(0)
-    app.prompt.draft = "x" * max_chars
-    app.prompt.cursor = max_chars
-    app.prompt.selection_anchor = max_chars - 1
-
-    app._handle_keypress(ord("y"))
-
-    assert len(app.prompt.draft) == max_chars
-    assert app.prompt.draft.endswith("y")
-    assert app.prompt.cursor == max_chars
-    assert app.prompt.selection_bounds() is None
-
-
-def test_prompt_clicking_canvas_commits_and_starts_drawing(app):
-    app.prompt.begin_edit(0)
-    app.prompt.draft = "blue lake"
-    app.prompt.cursor = len(app.prompt.draft)
-    x, y = _canvas_point(app)
-
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, x, y, 0, None)
-
-    assert app.prompt.committed() == "blue lake"
-    assert app.prompt.editing is False
-    assert app.canvas.drawing is True
-
-
-def test_prompt_selection_does_not_block_next_canvas_stroke(app):
-    _replace_prompt(app, "blue lake")
-    app.prompt.begin_edit(0)
-    app.prompt.select_all()
-    x, y = _canvas_point(app)
-
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, x, y, 0, None)
-
-    assert app.prompt.committed() == "blue lake"
-    assert app.prompt.editing is False
-    assert app.prompt.selection_bounds() is None
-    assert app.canvas.drawing is True
-
-
-def test_prompt_commit_marks_existing_mask_ready(app):
-    app.canvas.mask[5:10, 5:10] = 255
-    app._gen_state = GenState.IDLE
-    app._inference_steps = 10
-
-    _replace_prompt(app, "ink sketch")
-
-    assert app._gen_state == GenState.READY
-    assert app._inference_steps == app.cfg.inference.min_inference_steps
-
-
-@pytest.mark.threaded
-def test_generation_uses_committed_runtime_prompt(app):
-    _replace_prompt(app, "crystal forest")
-    app.canvas.mask[20:30, 20:30] = 150
-    app._gen_state = GenState.READY
-    app._reset_ack.set()
-
-    _run_one_generation(app)
-
-    assert app.pipe.prompts[-1] == "crystal forest"
-
-
-def test_adjust_max_inference_steps_clamps_runtime_state(app):
-    app._inference_steps = 4
-    app.current_inference_steps = 4
-
-    app._adjust_max_inference_steps(-2)
-    app._adjust_max_inference_steps(-2)
-
-    assert app._max_inference_steps == app.cfg.inference.min_inference_steps + 0
-    assert app._inference_steps == app._max_inference_steps
-    assert app.current_inference_steps == app._max_inference_steps
-
-
-def test_ui_generation_progress_is_zero_when_idle(app):
-    app._gen_state = GenState.IDLE
-    app.animator._generation_progress = 1.0
-    assert app._ui_generation_progress() == 0.0
-
-
-def test_ui_generation_progress_clamps_when_active(app):
-    app._gen_state = GenState.READY
-    app.animator._generation_progress = 1.7
-    assert app._ui_generation_progress() == 1.0
-
-
-def test_save_sets_ui_notice_with_path(app, monkeypatch):
-    monkeypatch.setattr("os.path.isfile", lambda _p: False)
-    monkeypatch.setattr("cv2.imwrite", lambda _p, _img: True)
-
-    app._save_image()
-    notice = app._current_ui_notice()
-
-    assert notice is not None
-    assert "Saved snapshot:" in notice
-    assert "saved_image_" in notice
-    assert notice.endswith(".png")
-
-
-def test_reset_from_idle_stays_idle(app):
-    app.reset_canvas()
-    assert app._gen_state == GenState.IDLE
-
-
-def test_reset_from_ready_goes_idle(app):
-    app._gen_state = GenState.READY
-    app.reset_canvas()
-    assert app._gen_state == GenState.IDLE
-
-
-def test_reset_from_generating_goes_resetting(app):
-    app._gen_state = GenState.GENERATING
-    app.reset_canvas()
-    assert app._gen_state == GenState.RESETTING
-
-
-def test_reset_clears_thread_error(app):
-    app._thread_error = "some error"
-    app.reset_canvas()
-    assert app._thread_error is None
-
-
-# -- thread error handling ---------------------------------------------------
-
-@pytest.mark.threaded
-def test_thread_error_recorded_on_pipeline_failure(failing_app):
-    """When the pipeline raises, _thread_error is populated and state recovers."""
-    app = failing_app
-    app.canvas.mask[30:35, 30:35] = 150
-    app._gen_state = GenState.READY
-
-    _run_one_generation(app)
-
-    assert app._thread_error is not None
-    assert "Simulated pipeline failure" in app._thread_error
-    # State should recover to READY (retryable)
-    assert app._gen_state == GenState.READY
-
-
-@pytest.mark.threaded
-def test_thread_error_persists_across_successful_generations(app):
-    """Thread errors are sticky: only reset/undo clears them so transient
-    failures stay visible to the user across subsequent successful runs."""
-    app._thread_error = "stale error"
-    app.canvas.mask[30:35, 30:35] = 150
-    app._gen_state = GenState.READY
-
-    _run_one_generation(app)
-
-    assert app._thread_error == "stale error"
-
-
-def test_thread_error_cleared_by_reset(app):
-    """Resetting the canvas clears any sticky thread error."""
-    app._thread_error = "stale error"
-    app.reset_canvas()
-    assert app._thread_error is None
-
-
-# -- full generation cycle ---------------------------------------------------
-
-@pytest.mark.threaded
-def test_generation_produces_nonzero_frame(app):
-    """A full generation cycle produces a visible display frame."""
-    app.canvas.mask[20:40, 20:40] = 150
-    app._gen_state = GenState.READY
-
-    _run_one_generation(app)
-
-    assert app._gen_count >= 1
-    frame = app.animator.get_display_frame()
-    assert frame.shape == (64, 64, 3)
-    # MockPipeline produces (128,128,128) fill—at least some pixels should reflect that
-    assert frame.mean() > 10
-
-
-@pytest.mark.threaded
-def test_inference_steps_ramp_after_generation(app):
-    """After generation, inference steps increase by the configured rate."""
-    app.canvas.mask[20:40, 20:40] = 150
-    app._gen_state = GenState.READY
-    initial_steps = app._inference_steps
-
-    _run_one_generation(app)
-
-    expected = min(
-        initial_steps + app.cfg.inference.rate_inference_steps_change,
-        app.cfg.inference.max_inference_steps,
-    )
-    assert app._inference_steps == expected
-
-
-@pytest.mark.threaded
-def test_generation_ramp_respects_runtime_max_steps(app):
-    app.canvas.mask[20:40, 20:40] = 150
-    app._gen_state = GenState.READY
-    app._max_inference_steps = 3
-    app._inference_steps = 3
-
-    _run_one_generation(app)
-
-    assert app._inference_steps == 3
-
-
-# -- canvas input validation -------------------------------------------------
-
-def test_canvas_clamps_out_of_bounds_coords(app):
-    """Drawing at negative or oversized coords does not crash."""
-    app.canvas.begin_stroke(-10, -10)
-    app.canvas.continue_stroke(9999, 9999)
-    app.canvas.end_stroke(9999, -5)
-    # No exception raised; drawing state is clean
-    assert app.canvas.drawing is False
-
-
-@pytest.mark.threaded
-def test_reset_during_generation_does_not_commit_stale_result(monkeypatch, patch_cv_window, slow_pipeline_cls):
-    """Resetting mid-generation should keep the reset canvas, not stale output."""
-    monkeypatch.setattr("cv_scribble_diffusion.app.app.DiffusionPipeline", slow_pipeline_cls)
-    app = App(_make_cfg())
-
-    app.canvas.mask[20:40, 20:40] = 150
-    app._gen_state = GenState.READY
-
-    t = threading.Thread(target=app.async_diffusion, daemon=True)
-    t.start()
-
-    deadline = time.time() + 3.0
-    while time.time() < deadline and app._gen_state != GenState.GENERATING:
-        time.sleep(0.01)
-
-    app.reset_canvas()
-
-    # Mimic display-loop reset acknowledgement in this integration test.
-    deadline = time.time() + 3.0
-    while time.time() < deadline:
-        if app._gen_done.is_set():
-            app._gen_done.clear()
-            app._gen_state = GenState.IDLE
-            app._reset_ack.set()
-            break
-        time.sleep(0.01)
-
-    # Canvas should be fully blank after reset—no stale pipeline output.
-    assert np.all(np.array(app.canvas.image) == 0), \
-        "Canvas image must be blank after reset during generation"
-    assert np.all(app.canvas.mask == 0), \
-        "Canvas mask must be blank after reset during generation"
-
-    # Stop the thread to prevent it leaking into subsequent tests.
-    app._stop_event.set()
-    t.join(timeout=2)
-
-
-# -- backoff and consecutive failures ----------------------------------------
-
-@pytest.mark.threaded
-def test_consecutive_failure_increments_and_records_error(
-    monkeypatch, patch_cv_window, always_failing_pipeline_cls,
-):
-    """AlwaysFailingPipeline should increment _consecutive_failures each cycle."""
-    monkeypatch.setattr("cv_scribble_diffusion.app.app.DiffusionPipeline", always_failing_pipeline_cls)
-    app = App(_make_cfg())
-    app.canvas.mask[20:30, 20:30] = 150
-    app._gen_state = GenState.READY
-    app._reset_ack.set()
-
-    t = threading.Thread(target=app.async_diffusion, daemon=True)
-    t.start()
-
-    # Wait until at least 3 failures accumulate
-    deadline = time.time() + 10
-    while time.time() < deadline and app._consecutive_failures < 3:
-        time.sleep(0.05)
-
-    app._stop_event.set()
-    t.join(timeout=2)
-
-    assert app._consecutive_failures >= 3
-    assert app._thread_error is not None
-    assert "Persistent simulated failure" in app._thread_error
-
-
-@pytest.mark.threaded
-def test_consecutive_failure_triggers_ui_notice_after_threshold(
-    monkeypatch, patch_cv_window, always_failing_pipeline_cls,
-):
-    """After _max_consecutive_failures, a UI notice should be set."""
-    monkeypatch.setattr("cv_scribble_diffusion.app.app.DiffusionPipeline", always_failing_pipeline_cls)
-    app = App(_make_cfg())
-    app._max_consecutive_failures = 2  # lower threshold for faster test
-    app.canvas.mask[20:30, 20:30] = 150
-    app._gen_state = GenState.READY
-    app._reset_ack.set()
-
-    t = threading.Thread(target=app.async_diffusion, daemon=True)
-    t.start()
-
-    deadline = time.time() + 10
-    while time.time() < deadline and app._consecutive_failures < 2:
-        time.sleep(0.05)
-
-    app._stop_event.set()
-    t.join(timeout=2)
-
-    assert app._consecutive_failures >= 2
-    notice = app._ui_notice
-    assert notice is not None
-    assert "failing repeatedly" in notice
-
-
-# -- FPS cycling -------------------------------------------------------------
-
-def test_cycle_fps_wraps_around(app):
-    initial_fps = app._display_fps
-    opts = app.cfg.ui.display_fps_options
-    # Cycle through all options to wrap back
-    for _ in range(len(opts)):
-        app._cycle_fps()
-    assert app._display_fps == initial_fps
-
-
-def test_cycle_fps_advances(app):
-    opts = app.cfg.ui.display_fps_options
-    app._cycle_fps()
-    assert app._display_fps == opts[app._fps_index]
-
-
-# -- UI notice expiry --------------------------------------------------------
-
-def test_ui_notice_expires_after_duration(app):
-    app._set_ui_notice("test notice", duration_s=0.1)
-    assert app._current_ui_notice() == "test notice"
-    time.sleep(0.15)
-    assert app._current_ui_notice() is None
-
-
-def test_ui_notice_clears_fields_on_expiry(app):
-    app._set_ui_notice("test notice", duration_s=0.1)
-    time.sleep(0.15)
-    app._current_ui_notice()
-    assert app._ui_notice is None
-    assert app._ui_notice_until == 0.0
-
-
-# -- save failure path -------------------------------------------------------
-
-def test_save_failure_sets_notice(app, monkeypatch):
-    monkeypatch.setattr("os.path.isfile", lambda _p: False)
-    monkeypatch.setattr("cv2.imwrite", lambda _p, _img: False)
-
-    app._save_image()
-    notice = app._current_ui_notice()
-    assert notice is not None
-    assert "Save failed" in notice
-
-
-def test_save_duplicate_filename_appends_suffix(app, monkeypatch):
-    """When the timestamped file exists, a _1 suffix is appended."""
-    call_count = 0
-
-    def fake_isfile(path):
-        nonlocal call_count
-        call_count += 1
-        # First call: file exists. Second call (with _1): doesn't exist.
-        return call_count <= 1
-
-    monkeypatch.setattr("os.path.isfile", fake_isfile)
-    written_paths = []
-    monkeypatch.setattr("cv2.imwrite", lambda p, _img: (written_paths.append(p), True)[-1])
-
-    app._save_image()
-    assert len(written_paths) == 1
-    assert "_1.png" in written_paths[0]
-
-
-# -- adjust max inference steps (increase) -----------------------------------
-
-def test_adjust_max_inference_steps_increase(app):
-    original_max = app._max_inference_steps
-    app._adjust_max_inference_steps(2)
-    assert app._max_inference_steps == original_max + 2
-
-
-def test_adjust_max_inference_steps_caps_at_runtime_ceiling(app):
-    """Runtime cap comes from the explicit config ceiling."""
-    runtime_cap = app.cfg.inference.runtime_step_cap
-    app._adjust_max_inference_steps(999)
-    assert app._max_inference_steps == runtime_cap
-
-
-def test_adjust_brush_thickness_caps_at_config_max(app):
-    app.canvas.set_brush_thickness(app.cfg.ui.max_brush_thickness)
-    app._adjust_brush_thickness(1)
-    assert app.canvas.brush_thickness == app.cfg.ui.max_brush_thickness
-
-
-def test_adjust_brush_thickness_caps_at_config_min(app):
-    app.canvas.set_brush_thickness(app.cfg.ui.min_brush_thickness)
-    app._adjust_brush_thickness(-1)
-    assert app.canvas.brush_thickness == app.cfg.ui.min_brush_thickness
-
-
-# -- trigger_exit unblocks events -------------------------------------------
-
-def test_trigger_exit_sets_stop_event(app):
-    app.trigger_exit()
-    assert app.exit_triggered is True
-    assert app._stop_event.is_set()
-
-
-def test_trigger_exit_unblocks_reset_ack(app):
-    app._reset_ack.clear()
-    app.trigger_exit()
-    assert app._reset_ack.is_set()
-
-
-def test_trigger_exit_unblocks_gen_done(app):
-    app._gen_done.clear()
-    app.trigger_exit()
-    assert app._gen_done.is_set()
-
-
-# -- undo clears thread error -----------------------------------------------
-
-def test_undo_clears_thread_error(app):
-    """Undo (via _restore_snapshot) should clear sticky thread errors."""
-    x, y = _canvas_point(app)
-    app.mouse_callback(cv2.EVENT_LBUTTONDOWN, x, y, 0, None)
-    app.canvas.commit_active_to_mask()
-    app.mouse_callback(cv2.EVENT_LBUTTONUP, x, y, 0, None)
-    app._thread_error = "some error"
-    app._undo_last_stroke()
-    assert app._thread_error is None
-
-
-# -- _DiffusionCancelled during generation -----------------------------------
-
-@pytest.mark.threaded
-def test_stop_event_during_pipeline_cancels_cleanly(
-    monkeypatch, patch_cv_window, mock_pipeline_cls,
-):
-    """Setting _stop_event mid-pipeline should raise _DiffusionCancelled and exit."""
-    from conftest import MockPipeline
-
-    class StopDuringStepPipeline(MockPipeline):
-        def run_inpaint(self_pipe, *args, **kwargs):
-            step_callback = kwargs.get("step_callback")
-            if step_callback:
-                import torch
-                # Set stop event before the first step callback
-                app._stop_event.set()
-                step_callback(0, 2, torch.rand(1, 3, 8, 8))
-            from PIL import Image
-            return Image.new("RGB", (64, 64), (128, 128, 128))
-
-    monkeypatch.setattr("cv_scribble_diffusion.app.app.DiffusionPipeline", StopDuringStepPipeline)
-    app = App(_make_cfg())
-    app.canvas.mask[20:30, 20:30] = 150
-    app._gen_state = GenState.READY
-    app._reset_ack.set()
-
-    t = threading.Thread(target=app.async_diffusion, daemon=True)
-    t.start()
-    t.join(timeout=5)
-
-    assert not t.is_alive(), "Thread should exit after _DiffusionCancelled"
-    # No error should be recorded — this is a clean cancellation
-    assert app._thread_error is None
+def no_paint(app, monkeypatch):
+    """Without the paint that spreads below the strokes while a test looks at them."""
+    monkeypatch.setattr(app.animator, "add_ink", lambda *_: None)
+
+
+def test_strokes_are_shown_in_their_colour(app, no_paint):
+    app.perform("colour_1", source="Test")
+    draw(app, (8, 10))
+    assert tuple(_canvas(app)[10, 8]) == RED[::-1]
+    app.perform("mask", source="Test")
+    assert not _canvas(app)[10, 8].any()
+    press(app, *canvas_point(app, 40, 10))  # the stroke being drawn shows all the same
+    assert tuple(_canvas(app)[10, 40]) == RED[::-1]
+    assert not _canvas(app)[30, 40].any()
+
+
+def test_hidden_strokes_are_shown_to_the_eraser(app, no_paint):
+    draw(app, (8, 10))
+    app.perform("mask", source="Test")
+    app.perform("eraser", source="Test")
+    assert _canvas(app)[10, 8].any()
+
+
+def test_colours_are_shown_at_another_display_size(patch_cv_window):
+    cfg = small_config(size=(128, 128))
+    cfg.ui.present_size = (64, 64)
+    cfg.ui.brush_thickness = 1
+    app = App(cfg, MockPipeline())
+    app.perform("colour_1", source="Test")
+    draw(app, (8, 10), (40, 10))
+    assert np.all(_canvas(app)[10, 9:40] == RED[::-1])
+
+
+def test_ring_follows_the_mouse_while_the_eraser_is_over_the_canvas(app, no_paint):
+    draw(app, (4, 4))  # or the hint would be there
+    app.perform("eraser", source="Test")
+    move(app, *canvas_point(app, 32, 32))
+    ringed = _canvas(app).copy()
+    assert ringed[32 - app.brush.radius, 32].any() and not ringed[32, 32].any()
+    left, top = app.ui.canvas_area[:2]
+    move(app, left - 2, top + 32)  # half of a ring there would still be on the canvas
+    assert not _canvas(app)[12:52].any()
+    app.perform("auto", source="Test")
+    move(app, *canvas_point(app, 32, 32))
+    assert not _canvas(app)[12:52].any()
+
+
+# -- accidents ------------------------------------------------------------------
+
+@pytest.mark.parametrize("platform_letters", [True, False])
+def test_typing_beside_the_prompt_field_changes_nothing(app, monkeypatch, platform_letters):
+    """On some systems Z and Y have to work alone, but they take each other back."""
+    letters = {"z": "undo", "y": "redo"} if platform_letters else {}
+    keys = {key: action for key, action in input_controller._KEY_ACTIONS.items()
+            if not isinstance(key, str)}
+    monkeypatch.setattr(input_controller, "_KEY_ACTIONS", {**keys, **letters})
+    draw(app, (8, 10))
+    draw(app, (40, 10))
+    before = strokes(app)
+    type_keys(app, *"a zany blue Unicorn, 2 lazy clouds")
+    if platform_letters:
+        app.perform("redo", source="Test")
+        app.perform("redo", source="Test")
+    assert strokes(app) is before
+    assert app.engine.status.mode is Mode.REFINE
+    if not platform_letters:
+        assert "click on it first" in app.notice
+
+
+@pytest.mark.parametrize("letter", list("aAnNlLrRtTuUzZyY ") + list("0123456789"))
+def test_nothing_that_can_be_typed_replaces_the_picture(letter):
+    assert input_controller._KEY_ACTIONS.get(letter) in (None, "undo", "redo")
+
+
+def test_letters_are_shortcuts_only_where_they_have_to_be():
+    letters = {key for key in input_controller._KEY_ACTIONS if isinstance(key, str)}
+    assert letters == (set() if sys.platform == "win32" else {"z", "y"})
+
+
+def test_vary_is_lit_while_the_app_varies(app):
+    x, y = button_point(app, "vary")
+
+    def brightness():
+        return app._compose_frame()[y - 12, x].sum()
+
+    before = brightness()
+    app.perform("vary", source="Test")
+    assert brightness() > before
+    app.perform("vary", source="Test")
+    assert brightness() == before
+
+
+@pytest.mark.parametrize("way", ["key", "button"])
+def test_styles_follow_each_other_and_begin_again(app, way):
+    """The settings say with which one the app starts."""
+    names, told = list(STYLES), []
+    start = names.index(app.cfg.reveal.style)
+    for _ in names:
+        if way == "key":
+            type_keys(app, CTRL_T)
+        else:
+            _click_button(app, "style")
+        told.append(app.notice)
+        assert type(app.animator._paint) is STYLES[names[(start + len(told)) % len(names)]].paint
+    assert told == [STYLES[name].about for name in names[start + 1:] + names[:start + 1]]
+
+
+def test_another_style_changes_nothing_of_the_drawing(app):
+    """Not even the stroke that is being drawn ends."""
+    draw(app, (8, 10))
+    press(app, *canvas_point(app, 30, 10))
+    app._hand_over_ink()
+    before = app.engine.drawing
+    type_keys(app, CTRL_T)
+    assert app.engine.drawing is before and app.brush.drawing
+    drag(app, *canvas_point(app, 50, 10))
+    release(app, *canvas_point(app, 50, 10))
+    assert strokes(app)[10, 48]
+    app.perform("undo", source="Test")
+    assert not strokes(app)[10, 30:].any() and strokes(app)[10, 8]
+
+
+def test_buttons_that_would_do_nothing_are_dim(app):
+    def off():
+        return set(app._controls(app.engine.status).off)
+
+    assert off() == {"undo", "redo", "new", "save", "clear"}
+    draw(app, (8, 10))
+    assert off() == {"redo", "save"}  # there is no picture of it yet
+    _give_picture(app)
+    assert off() == {"redo"}
+    app.perform("undo", source="Test")
+    assert off() == {"undo", "new", "save", "clear"}
+
+
+def test_controls_step_back_while_one_draws(app, clock):
+    def strength():
+        return app._controls(app.engine.status).strength
+
+    strength()
+    press(app, *canvas_point(app, 8, 10))
+    clock.now += 0.5
+    assert strength() < 0.3
+    release(app, *canvas_point(app, 8, 10))
+    clock.now += 0.5
+    assert strength() < 0.3  # another stroke may follow
+    move(app, *button_point(app, "undo"))
+    clock.now += 0.5
+    assert strength() == 1.0
+
+
+def test_controls_stay_if_the_settings_say_so(patch_cv_window, clock):
+    cfg = small_config()
+    cfg.ui.fade_controls = False
+    app = App(cfg, MockPipeline())
+    press(app, *canvas_point(app, 8, 10))
+    clock.now += 0.5
+    assert app._controls(app.engine.status).strength == 1.0
+
+
+def _count_steps(app):
+    steps = 0
+    while app.engine.undo():
+        steps += 1
+    return steps
+
+
+@pytest.mark.parametrize("key", [CTRL_N, CTRL_L, CTRL_R, ENTER])
+def test_held_key_counts_once(app, clock, key):
+    performed = []
+    app.perform = lambda action, source: performed.append(action)
+    type_keys(app, key)
+    clock.now += 0.9  # some systems wait this long before they repeat a key
+    for _ in range(50):
+        type_keys(app, key)
+        clock.now += 0.03
+    assert len(performed) == 1
+    clock.now += 2
+    type_keys(app, key)
+    assert len(performed) == 2
+
+
+def test_held_undo_goes_on(app, clock):
+    for x in (8, 24, 40):
+        draw(app, (x, 10))
+    type_keys(app, CTRL_Z, CTRL_Z, CTRL_Z)
+    assert not strokes(app).any()
+
+
+@pytest.mark.parametrize("action", ["new", "clear", "vary", "save"])
+def test_double_click_on_a_button_that_is_not_to_be_hit_twice_counts_once(
+        app, action, double_click):
+    draw(app, (8, 10))
+    performed = []
+    app.perform = lambda name, source: performed.append(name)
+    double_click(app, *button_point(app, action))
+    assert performed == [action]
+
+
+@pytest.mark.parametrize("action, told", [
+    ("undo", "Nothing to undo"), ("redo", "Nothing to redo"), ("new", "Nothing is drawn yet"),
+    ("clear", "Nothing to clear"), ("save", "There is no picture yet"),
+])
+def test_action_without_an_effect_says_so(app, action, told):
+    app.perform(action, source="Test")
+    assert app.notice == told
+    assert _count_steps(app) == 0
+
+
+@pytest.mark.parametrize("action", ["new", "clear", "vary"])
+def test_message_says_how_to_get_the_picture_back(app, action):
+    draw(app, (8, 10))
+    app.perform(action, source="Test")
+    assert "Undo" in app.notice
+
+
+def test_message_fits_beside_the_smallest_canvas(app):
+    x1, _y1, x2, _y2 = app.ui.stage_area
+    draw(app, (8, 10))
+    for action in ("vary", "undo", "redo", "vary", "vary", "new",
+                   "clear", "undo", "exit", "colour_1", "auto", "eraser"):
+        app.perform(action, source="Test")
+        assert text_size(app.notice, 12)[0] < x2 - x1 - 44
+    for erased_at in ((50, 50), (8, 10)):
+        draw(app, erased_at)
+        assert text_size(app.notice, 12)[0] < x2 - x1 - 44
+
+
+# -- sliders and the size of the brush ------------------------------------------
+
+@pytest.mark.parametrize("action", ["size", "quality"])
+def test_slider_is_opened_and_closed_by_its_control(app, clock, action):
+    _click_button(app, action)
+    assert app.open_slider == action
+    clock.now += 1
+    _click_button(app, action)
+    assert app.open_slider is None
+
+
+def test_double_click_leaves_a_slider_open(app, double_click):
+    double_click(app, *button_point(app, "size"))
+    assert app.open_slider == "size"
+
+
+def test_one_slider_takes_the_place_of_the_other(app):
+    _click_button(app, "size")
+    _click_button(app, "quality")
+    assert app.open_slider == "quality"
+
+
+@pytest.mark.parametrize("action, least, most", [("size", 1, 20), ("quality", 2, 86)])
+def test_slider_reaches_every_value_and_shows_it(app, action, least, most):
+    def value():
+        return app.brush.size if action == "size" else app.engine.status.max_steps
+
+    _click_button(app, action)
+    for wanted in range(least, most + 1):
+        if action == "size":
+            app.brush.size = wanted
+        else:
+            app.engine.set_max_steps(wanted)
+        shown = app._slider_value()
+        click(app, *slider_point(app, shown))
+        assert abs(value() - wanted) <= max(0, (most - least) // 40)
+    assert shown == 1.0
+
+
+def test_slider_follows_the_mouse_until_the_button_is_released(app):
+    _click_button(app, "size")
+    x, y = slider_point(app, 0.0)
+    press(app, x, y)
+    assert app.brush.size == 1
+    drag(app, x + 5000, y + 300)
+    assert app.brush.size == 20 and not strokes(app).any()
+    release(app, x + 5000, y + 300)
+    drag(app, x, y)  # with a button that was pressed in another window
+    assert app.brush.size == 20 and app.open_slider == "size"
+
+
+def test_drawing_closes_a_slider_and_is_not_held_up_by_it(app):
+    _click_button(app, "size")
+    draw(app, (8, 10))
+    assert app.open_slider is None
+    assert strokes(app)[10, 8]
+
+
+def test_slider_covers_what_is_under_it(patch_cv_window):
+    app = App(full_size_config(), MockPipeline())
+    _click_button(app, "size")
+    x, y = slider_point(app, 0.5)
+    assert app.ui.on_canvas(x, y)
+    click(app, x, y)
+    assert not strokes(app).any()
+
+
+def test_escape_closes_a_slider_first(app):
+    _click_button(app, "quality")
+    type_keys(app, ESC, ESC)
+    assert app.open_slider is None and not app.exit_triggered
+    type_keys(app, ESC)
+    assert app.exit_triggered
+
+
+def test_change_of_the_steps_is_announced_once(app):
+    _click_button(app, "quality")
+    x, y = slider_point(app, 1.0)
+    press(app, x, y)
+    assert "86 steps" in app.notice
+    app.notify("something else")
+    drag(app, x + 5, y)
+    assert app.notice == "something else"
+
+
+def test_open_slider_is_on_the_screen(app):
+    draw(app, (30, 30))
+    before = app._compose_frame()
+    _click_button(app, "size")
+    x1, y1, x2, y2 = app.ui.slider_area("size")
+    assert np.any(before[y1:y2, x1:x2] != app._compose_frame()[y1:y2, x1:x2])
+
+
+def test_brush_stays_within_the_configured_range(app):
+    for _ in range(100):
+        app.perform("brush_inc", source="Test")
+    assert app.brush.size == app.cfg.ui.max_brush_thickness
+    for _ in range(100):
+        app.perform("brush_dec", source="Test")
+    assert app.brush.size == app.cfg.ui.min_brush_thickness
+
+
+@pytest.mark.parametrize("drawing_takes, frame_takes", [(0.02, 0.05), (0.2, 0.2)])
+def test_time_spent_on_a_frame_counts_towards_the_frame_rate(
+        app, monkeypatch, drawing_takes, frame_takes):
+    class Clock:
+        now = 0.0
+        monotonic = perf_counter = staticmethod(lambda: Clock.now)
+
+        @staticmethod
+        def sleep(seconds):
+            assert seconds <= 0.004  # or the mouse would be asked too rarely
+            Clock.now += seconds
+
+    shown_at = []
+
+    def show(_name, _frame):
+        shown_at.append(Clock.now)
+        Clock.now += drawing_takes
+        if len(shown_at) == 4:
+            app.exit_triggered = True
+
+    monkeypatch.setattr(app_module, "time", Clock)
+    monkeypatch.setattr("cv2.imshow", show)
+    app.cfg.ui.display_fps = 20
+
+    app.run()
+
+    assert np.diff(shown_at[:4]) == pytest.approx([frame_takes] * 3)
+
+
+# -- exit confirmation --------------------------------------------------------
+
+def test_exit_needs_a_second_request(app, clock):
+    type_keys(app, ESC)
+    assert not app.exit_triggered
+    assert "again to quit" in app.notice
+
+    clock.now += 2
+    type_keys(app, ESC)
+    assert app.exit_triggered
+
+
+def test_exit_request_expires(app, clock):
+    type_keys(app, ESC)
+    clock.now += 3
+    type_keys(app, ESC)
+    assert not app.exit_triggered
+
+
+@pytest.mark.parametrize("other", ["key", "stroke", "prompt", "button"])
+def test_exit_request_is_forgotten_after_anything_else(app, clock, other):
+    type_keys(app, ESC)
+    if other == "key":
+        type_keys(app, TAB)
+    elif other == "stroke":
+        draw(app, (8, 10))
+    elif other == "button":
+        _click_button(app, "mask")
+    else:
+        click(app, *prompt_point(app))
+        type_keys(app, ENTER)
+    type_keys(app, ESC)
+    assert not app.exit_triggered
+
+
+# -- prompt field in the window -----------------------------------------------
+
+def test_prompt_is_edited_with_mouse_and_keyboard(app):
+    click(app, *prompt_point(app))
+    assert app.prompt.editing
+    type_keys(app, CTRL_A, *"neon city", ENTER)
+    assert app.prompt.text == "neon city"
+    assert not app.prompt.editing
+
+
+def test_shortcuts_are_text_while_the_prompt_is_edited(app):
+    draw(app, (8, 10))
+    click(app, *prompt_point(app))
+    type_keys(app, CTRL_A, *"z u Z", ENTER)
+    assert app.prompt.text == "z u Z"
+    assert strokes(app).any()
+
+
+def test_escape_leaves_the_prompt_without_asking_to_exit(app):
+    before = app.prompt.text
+    click(app, *prompt_point(app))
+    type_keys(app, "x", ESC)
+    assert app.prompt.text == before
+    assert not app.prompt.editing
+    type_keys(app, ESC)
+    assert not app.exit_triggered
+
+
+@pytest.mark.parametrize("key", [ENTER, ESC])
+def test_key_that_leaves_the_prompt_does_nothing_else_while_it_is_held(app, clock, key):
+    """Or the app would be closed, or save a picture that nobody asked for."""
+    click(app, *prompt_point(app))
+    performed = []
+    app.perform = lambda action, source: performed.append(action)
+    type_keys(app, key)
+    clock.now += 0.9
+    for _ in range(50):
+        type_keys(app, key)
+        clock.now += 0.03
+    assert not app.prompt.editing and performed == []
+    clock.now += 2
+    type_keys(app, key)
+    assert len(performed) == 1
+
+
+def test_double_click_selects_the_whole_prompt(app, double_click):
+    double_click(app, *prompt_point(app))
+    assert app.prompt.editing
+    type_keys(app, "x", ENTER)
+    assert app.prompt.text == "x"
+
+
+def test_slow_double_click_counts_if_the_window_system_says_so(app, clock):
+    """How quick it has to be is a setting of the desktop."""
+    x, y = prompt_point(app)
+    click(app, x, y)
+    clock.now += 0.8
+    press(app, x, y)
+    _report_double_click(app, x, y)
+    release(app, x, y)
+    assert app.prompt.info().selection == (0, len(app.prompt.text))
+
+
+@pytest.mark.parametrize("seconds, distance", [(0.8, 0), (0.1, 20)])
+def test_two_separate_clicks_only_place_the_cursor(app, clock, seconds, distance):
+    x, y = prompt_point(app)
+    click(app, x, y)
+    clock.now += seconds
+    click(app, x - distance, y)
+    assert app.prompt.info().selection is None
+
+
+@pytest.mark.parametrize("end", [release, move], ids=["released", "release not reported"])
+def test_dragging_over_the_prompt_selects_text(patch_cv_window, end):
+    app = App(full_size_config(), MockPipeline())
+    x1, y1, x2, _y2 = app.ui.prompt_area
+    press(app, x1 + 1, y1 + 12)
+    drag(app, x2 + 200, y1 + 12)
+    end(app, x2 + 200, y1 + 12)
+    drag(app, x1 + 1, y1 + 12)  # with a button that was pressed in another window
+    assert app.prompt.info().selection == (0, len(app.prompt.text))
+
+
+def test_clicking_the_canvas_applies_the_prompt_and_draws(app):
+    click(app, *prompt_point(app))
+    type_keys(app, CTRL_A, *"blue lake")
+    draw(app, (8, 10))
+    assert app.prompt.text == "blue lake"
+    assert strokes(app).any()
+
+
+# -- notices and saving -------------------------------------------------------
+
+def test_notice_expires(app, clock):
+    app.notify("hello", duration_s=2)
+    clock.now += 1.9
+    assert app.notice == "hello"
+    clock.now += 0.2
+    assert app.notice is None
+
+
+def test_saving_twice_in_a_second_keeps_both(app, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(app_module.time, "strftime", lambda _format: "saved_image_x")
+    _give_picture(app)
+
+    for _ in range(3):
+        app.perform("save", source="Test")
+
+    names = sorted(path.name for path in (tmp_path / "saved").iterdir())
+    assert names == ["saved_image_x.png", "saved_image_x_1.png", "saved_image_x_2.png"]
+    assert app.notice.endswith("saved_image_x_2.png")
+
+
+def test_picture_is_saved_in_its_own_size_without_the_strokes(tmp_path, monkeypatch,
+                                                              patch_cv_window):
+    monkeypatch.chdir(tmp_path)
+    cfg = small_config(size=(96, 64))
+    cfg.ui.present_size = (48, 32)
+    cfg.ui.save_dir = ""  # the folder the app runs in
+    app = App(cfg, MockPipeline())
+    draw(app, (8, 10))
+    _give_picture(app, (200, 40, 30))
+    app.perform("save", source="Test")
+    with Image.open(next(tmp_path.glob("*.png"))) as saved:
+        assert saved.size == (96, 64)
+        assert np.all(np.asarray(saved) == (200, 40, 30))
+
+
+def test_nothing_is_saved_before_there_is_a_picture(app, tmp_path, monkeypatch):
+    """It would be a black one, and the message would say that all is well."""
+    monkeypatch.chdir(tmp_path)
+    type_keys(app, ENTER)
+    draw(app, (8, 10))
+    app.perform("save", source="Test")
+    assert not list(tmp_path.rglob("*.png"))
+    assert app.notice == "There is no picture yet"
+
+
+def test_failed_save_is_reported(app, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    def fail(*_args):
+        raise PermissionError("read-only folder")
+
+    monkeypatch.setattr("PIL.Image.Image.save", fail)
+    _give_picture(app)
+    app.perform("save", source="Test")
+    assert "Save failed" in app.notice
+
+
+# -- what is shown ------------------------------------------------------------
+
+def test_ink_spreads_on_the_canvas_at_once(app):
+    """The engine is not even running here."""
+    app.perform("colour_1", source="Test")
+    draw(app, (30, 30), (34, 30))
+    assert wait_until(lambda: app.animator.current_frame()[30, 32, 2] >= RED[0] * 0.5)
+    blue, green, red = app.animator.current_frame()[30, 32].astype(int)
+    assert red > 2 * max(blue, green)
+
+
+def test_paint_knows_how_wide_the_line_is_in_the_picture(patch_cv_window, monkeypatch):
+    """The canvas can have another size, and the width decides how far paint goes."""
+    widths = []
+    for present_size in ((64, 64), (128, 128)):
+        cfg = small_config()
+        cfg.ui.present_size = present_size
+        cfg.ui.brush_thickness = 4
+        app = App(cfg, MockPipeline())
+        monkeypatch.setattr(app.animator, "add_ink", lambda *of_line: widths.append(of_line[-1]))
+        draw(app, (30, 30))
+    assert widths[0] == 2 * widths[1] > 0
+
+
+def test_eraser_brings_no_paint(app, monkeypatch):
+    draw(app, (30, 30))
+    app.perform("eraser", source="Test")
+    monkeypatch.setattr(app.animator, "add_ink", None)
+    draw(app, (30, 30), (34, 30))
+    assert not strokes(app).any()
+
+
+def test_ink_reaches_the_animation_before_the_engine(app, monkeypatch):
+    """Or a picture of it could seem to have begun before it was drawn."""
+    order = []
+    monkeypatch.setattr(app.animator, "add_ink", lambda *_: order.append("animation"))
+    monkeypatch.setattr(app.engine, "add_strokes", lambda *_: order.append("engine"))
+    draw(app, (30, 30))
+    assert order == ["animation", "engine"]
+
+
+def test_progress_bar_is_empty_when_nothing_is_wanted(app):
+    x1, y1, _x2, _y2 = app.ui.progress_area
+    draw(app, (30, 30))
+    app.perform("undo", source="Test")
+    app.animator.generation_started(None, None, None, None)
+    app.animator.step_finished(1, 2, lambda: None)  # leaves the progress at full
+    assert app._compose_frame()[y1, x1 + 2].max() < 60
+    draw(app, (8, 10))
+    assert app._compose_frame()[y1, x1 + 2].max() > 200
+
+
+def test_stroke_being_drawn_is_shown_even_with_hidden_strokes(app, no_paint):
+    draw(app, (8, 10))
+    app.perform("mask", source="Test")
+    x, y = canvas_point(app, 8, 10)
+    assert not app._compose_frame()[y, x].any()
+
+    press(app, *canvas_point(app, 40, 10))
+    frame = app._compose_frame()
+    x, y = canvas_point(app, 40, 10)
+    assert frame[y, x].any()
+
+
+def test_empty_canvas_is_not_being_painted(app, monkeypatch):
+    draw(app, (8, 10))
+    busy = app.engine.status
+    assert busy.phase is not Phase.IDLE
+    app.perform("clear", source="Test")
+    monkeypatch.setattr(type(app.engine), "status", busy)  # it has yet to notice
+    shown = []
+    monkeypatch.setattr(app.ui, "compose_frame", lambda **parts: shown.append(parts))
+    app._compose_frame()
+    assert not shown[0]["status"].painting and shown[0]["progress"] == 0
+
+
+def test_nothing_is_done_before_there_is_a_picture(app, monkeypatch):
+    shown = []
+    compose = app.ui.compose_frame
+    monkeypatch.setattr(app.ui, "compose_frame",
+                        lambda **parts: shown.append(parts["status"]) or compose(**parts))
+    app._compose_frame()
+    draw(app, (8, 10))
+    app._compose_frame()
+    assert [(status.painting, status.has_picture) for status in shown] == [
+        (False, False), (True, False)]
