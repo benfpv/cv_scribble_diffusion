@@ -12,6 +12,7 @@ from cv_scribble_diffusion.config import Size
 from cv_scribble_diffusion.ui.shapes import Colour
 
 _SMALLEST_SCALE = 0.5  # below this, nothing can be read any more
+_SHARE_OF_SCREEN = 0.85  # of the usable height or width, which leaves room on every side
 
 # Names of the Windows API.
 _SM_CYCAPTION = 4
@@ -22,7 +23,6 @@ _SPI_GETWORKAREA = 0x30
 _GWL_STYLE = -16
 _WS_MAXIMIZEBOX = 0x10000
 _SWP_ONLY_THE_FRAME = 0x37  # not the size, place, order, or focus, but draw the frame anew
-_NORMAL_DPI = 96
 _DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 _DWMWA_CAPTION_COLOR = 35
 
@@ -34,8 +34,7 @@ class Screen:
     top: int
     width: int
     height: int
-    frame: Size   # what the frame of a window adds to its width and height
-    scale: float  # how much larger the user wants everything; 1 is normal
+    frame: Size  # what the frame of a window adds to its width and height
 
 
 def read_screen(user32=None) -> Optional[Screen]:
@@ -56,21 +55,25 @@ def read_screen(user32=None) -> Optional[Screen]:
     frame = (2 * (user32.GetSystemMetrics(_SM_CXSIZEFRAME) + padding),
              2 * (user32.GetSystemMetrics(_SM_CYSIZEFRAME) + padding)
              + user32.GetSystemMetrics(_SM_CYCAPTION))
-    return Screen(area.left, area.top, area.right - area.left, area.bottom - area.top,
-                  frame, user32.GetDpiForSystem() / _NORMAL_DPI)
+    return Screen(area.left, area.top, area.right - area.left, area.bottom - area.top, frame)
 
 
 def fitting_scale(size: Size, screen: Optional[Screen], wanted: float = 0.0) -> float:
     """The scale for a window whose content has this *size* at a scale of 1.
 
-    Without a *wanted* one it is the scale of the screen. If the window would be
-    larger than the screen, it is a smaller one.
+    Without a *wanted* one, the window takes the same share of every screen. On a small
+    screen it takes more, up to a scale of 1, so that it can be read. It is never larger
+    than the screen.
     """
     if screen is None:
         return wanted or 1.0
-    largest = min((screen.width - screen.frame[0]) / size[0],
-                  (screen.height - screen.frame[1]) / size[1])
-    return max(_SMALLEST_SCALE, min(wanted or screen.scale, largest))
+
+    def filling(share: float) -> float:
+        return min((share * screen.width - screen.frame[0]) / size[0],
+                   (share * screen.height - screen.frame[1]) / size[1])
+
+    wanted = wanted or max(1.0, filling(_SHARE_OF_SCREEN))
+    return max(_SMALLEST_SCALE, min(wanted, filling(1.0)))
 
 
 def open_window(name: str, size: Size, screen: Optional[Screen], colour: Colour):

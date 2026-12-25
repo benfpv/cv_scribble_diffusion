@@ -57,7 +57,7 @@ class ModelConfig:
 class InferenceConfig:
     """What is generated, and how the quality rises from picture to picture."""
     mode: str = "refine"  # what happens while nothing is drawn
-    prompt: str = "colourful beautiful anime manga"
+    prompt: str = "a detailed picture, natural colours"
     guidance_scale: float = 3.5
     controlnet_conditioning_scale: float = 1.0
     colour_strength: float = 0.5  # how closely the picture follows the colours of the strokes
@@ -140,7 +140,7 @@ class UIConfig:
     show_prompt_box: bool = True
     prompt_max_chars: int = 160
     display_fps: int = 60
-    window_scale: float = 0.0  # 0 for the one that is set for the screen
+    window_scale: float = 0.0  # 0 for one that suits the screen
     save_dir: str = "saved"
     drawings_dir: str = "drawings"  # empty to keep none
 

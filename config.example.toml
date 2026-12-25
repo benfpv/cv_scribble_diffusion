@@ -28,7 +28,9 @@ enable_safety_checker = false
 # finished. With "vary", other pictures of the same strokes follow. Vary changes it while
 # the app runs.
 mode = "refine"
-prompt = "colourful beautiful anime manga"
+# What the picture is to show, and how. This one leaves the subject and the style to your
+# strokes and the models.
+prompt = "a detailed picture, natural colours"
 guidance_scale = 3.5
 controlnet_conditioning_scale = 1.0
 # How closely the picture follows the colours of your strokes, from 0 for not at all to 1.
@@ -77,8 +79,8 @@ fade_seconds = 0.9
 start_threshold = 0.9
 
 [ui]
-# Width and height at which the picture is shown. Without it, the picture is shown in
-# its own size.
+# Width and height at which the picture is shown, before the window is scaled. Without it,
+# they are those of the picture.
 # present_size = [768, 768]
 app_title = "Scribble Diffusion"
 # How the window looks. So far there is one look, "afterglow".
@@ -103,8 +105,9 @@ show_prompt_box = true
 prompt_max_chars = 160
 # How many times per second the window is drawn.
 display_fps = 60
-# How large everything in the window is. 0 follows the setting of the screen on Windows, and
-# is 1 on other systems. A window that would not fit on the screen becomes smaller.
+# How large everything in the window is. With 0, the window takes the same share of every
+# screen on Windows, with room on all sides; on other systems, 0 is the same as 1. A window
+# that would not fit on the screen becomes smaller; only Windows tells the app how large it is.
 window_scale = 0.0
 # Where Save puts the pictures.
 save_dir = "saved"

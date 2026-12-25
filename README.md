@@ -185,7 +185,7 @@ These settings in the `[ui]` section of `config.toml` change the window:
 - `look`: how it looks. So far there is one look, `afterglow`.
 - `glow`: how strongly the picture lights it up, or `0` for not at all.
 - `fade_controls`: whether the controls step back while you draw.
-- `window_scale`: how large everything is. Unless you set it, Windows decides with the scaling of your screen, and a window that would not fit is made smaller.
+- `window_scale`: how large everything is. Unless you set it, the window on Windows takes the same share of every screen, with room on all sides. On a small screen it takes more, so that it can be read, but it is never larger than the screen. On Linux and macOS, OpenCV does not tell how large the screen is, so everything has its normal size there until you set another, such as `1.5`.
 
 ### Mouse
 

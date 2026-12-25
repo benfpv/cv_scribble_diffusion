@@ -85,10 +85,10 @@ def double_click(request):
 
 # -- window -------------------------------------------------------------------
 
-@pytest.mark.parametrize("wanted, scale", [(0.0, 2.0), (1.5, 1.5)])
+@pytest.mark.parametrize("wanted", [0.0, 1.5])
 def test_window_is_as_large_as_the_screen_or_the_settings_say(
-        monkeypatch, patch_cv_window, wanted, scale):
-    screen = Screen(0, 0, 3840, 2080, frame=(26, 71), scale=2.0)
+        monkeypatch, patch_cv_window, wanted):
+    screen = Screen(0, 0, 3840, 2080, frame=(26, 71))
     opened = []
     monkeypatch.setattr(app_module, "read_screen", lambda: screen)
     monkeypatch.setattr(app_module, "open_window", lambda *args: opened.append(args))
@@ -97,7 +97,11 @@ def test_window_is_as_large_as_the_screen_or_the_settings_say(
 
     app = App(cfg, MockPipeline())
 
-    assert app.ui.scale == scale
+    scale = app.ui.scale
+    if wanted:
+        assert scale == wanted
+    else:
+        assert app.ui.window_size[1] + 71 == pytest.approx(0.85 * 2080, abs=3)
     assert opened == [("Scribble Diffusion", app.ui.window_size, screen, app.ui.look.room)]
     draw(app, (int(100 * scale), int(50 * scale)))  # in pixels of the window
     ys, xs = np.nonzero(strokes(app))

@@ -14,8 +14,7 @@ class _FakeUser32:
 
     metrics = {4: 23, 32: 4, 33: 4, 92: 4}
 
-    def __init__(self, dpi=96, knows_area=True):
-        self.dpi = dpi
+    def __init__(self, knows_area=True):
         self.knows_area = knows_area
         self.calls = []
 
@@ -32,14 +31,9 @@ class _FakeUser32:
     def GetSystemMetrics(self, index):
         return self.metrics[index]
 
-    def GetDpiForSystem(self):
-        return self.dpi
 
-
-@pytest.mark.parametrize("dpi, scale", [(96, 1.0), (144, 1.5), (192, 2.0)])
-def test_screen_is_read_without_taskbar_and_frame(dpi, scale):
-    screen = windowing.read_screen(_FakeUser32(dpi))
-    assert screen == Screen(0, 0, 1920, 1040, frame=(16, 39), scale=scale)
+def test_screen_is_read_without_taskbar_and_frame():
+    assert windowing.read_screen(_FakeUser32()) == Screen(0, 0, 1920, 1040, frame=(16, 39))
 
 
 def test_windows_is_told_first_not_to_stretch_the_window():
@@ -57,21 +51,22 @@ def test_other_systems_do_not_tell_their_screen(monkeypatch):
 @pytest.mark.skipif(not hasattr(ctypes, "windll"), reason="only Windows has it")
 def test_windows_has_everything_that_is_asked_for():
     for name in ("SetProcessDPIAware", "SystemParametersInfoW", "GetSystemMetrics",
-                 "GetDpiForSystem", "FindWindowW", "FindWindowExW", "GetCursorPos",
+                 "FindWindowW", "FindWindowExW", "GetCursorPos",
                  "WindowFromPoint"):
         assert getattr(ctypes.windll.user32, name)
 
 
-def _screen(width, height, scale=1.0, **place):
-    return Screen(place.get("left", 0), place.get("top", 0), width, height, (16, 39), scale)
+def _screen(width, height, left=0, top=0):
+    return Screen(left, top, width, height, frame=(16, 39))
 
 
 @pytest.mark.parametrize("screen, wanted, scale", [
-    (_screen(1920, 1040), 0.0, 1.0),
-    (_screen(3840, 2080, 2.0), 0.0, 2.0),       # as the screen is set
-    (_screen(3840, 2080, 2.0), 1.25, 1.25),     # as the settings say
-    (_screen(1366, 639, 1.25), 0.0, 1.0),       # as large as it fits
-    (_screen(1366, 639), 3.0, 1.0),
+    (_screen(1920, 1040), 0.0, 845 / 600),      # 85% of the height, with the frame
+    (_screen(1000, 2000), 0.0, 834 / 568),      # or of the width
+    (_screen(3840, 2080), 1.25, 1.25),          # as the settings say
+    (_screen(1920, 1040), 1.6, 1.6),
+    (_screen(1366, 728), 0.0, 1.0),             # so that it can be read
+    (_screen(1366, 639), 3.0, 1.0),             # as large as it fits
     (_screen(516, 2000), 0.0, 500 / 568),
     (_screen(200, 200), 0.0, 0.5),              # but never too small to read
     (None, 0.0, 1.0),
@@ -79,6 +74,17 @@ def _screen(width, height, scale=1.0, **place):
 ])
 def test_scale_follows_the_screen_and_fits_it(screen, wanted, scale):
     assert windowing.fitting_scale((568, 600), screen, wanted) == pytest.approx(scale)
+
+
+@pytest.mark.parametrize("size", [(568, 600), (900, 600), (400, 800)])
+@pytest.mark.parametrize("width, height", [
+    (1920, 1040), (2560, 1400), (3840, 2080), (3440, 1400), (5120, 1400), (1200, 1880),
+    (7680, 4240)])
+def test_window_takes_the_same_share_of_every_screen(width, height, size):
+    """Whatever its resolution and shape, and whatever the shape of the window."""
+    scale = windowing.fitting_scale(size, _screen(width, height))
+    shares = (scale * size[0] + 16) / width, (scale * size[1] + 39) / height
+    assert max(shares) == pytest.approx(0.85)
 
 
 @pytest.fixture
